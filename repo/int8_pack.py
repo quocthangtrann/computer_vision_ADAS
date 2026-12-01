@@ -1,8 +1,8 @@
-"""Đóng gói INT8 cho FPGA. Chạy SAU int8_sim.py (cùng --run hoặc --weights, --arch, --w, --h và --out).
-Dùng:  python repo/int8_pack.py --run runs/NAME --out handoff_s3b [--method pct] [--zip handoff_s3b_v1]
+"""INT8 packaging for the FPGA. Run AFTER int8_sim.py (same --run or --weights, --arch, --w, --h and --out).
+Usage:  python repo/int8_pack.py --run runs/NAME --out handoff_s3b [--method pct] [--zip handoff_s3b_v1]
        python repo/int8_pack.py --weights models_final/X_weights.pt --arch fsnet_m_p1s5 --w 640 --h 320 --out handoff_s3b_hd640
-Cần repo/int8_ref.py (bản tham chiếu NumPy): được chép vào gói rồi chạy thử.
-Cỡ khác 320x160: ảnh hiệu chuẩn và ảnh test lấy ở data/v2/hd_calib_{w}x{h}/ và hd_test_{w}x{h}/ (dựng bằng repo/make_hd_calib.py)."""
+Needs repo/int8_ref.py (the NumPy reference): it is copied into the pack and then test-run.
+For sizes other than 320x160: the calibration and test images are taken from data/v2/hd_calib_{w}x{h}/ and hd_test_{w}x{h}/ (built by repo/make_hd_calib.py)."""
 import os, sys, json, shutil, hashlib, argparse, subprocess
 import numpy as np, pandas as pd
 import int8_sim as sim
@@ -18,18 +18,18 @@ def sha(p):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--run', default=None)
-    ap.add_argument('--weights', default=None, help='thay cho --run: state_dict đã tách (models_final/*_weights.pt); phải trùng với lần chạy int8_sim.py')
+    ap.add_argument('--weights', default=None, help='instead of --run: a split-out state_dict (models_final/*_weights.pt); must match the int8_sim.py run')
     ap.add_argument('--arch', default='fsnet_m')
     ap.add_argument('--w', type=int, default=320)
     ap.add_argument('--h', type=int, default=160)
     ap.add_argument('--out', default='handoff_s3b')
     ap.add_argument('--method', default='pct')
-    ap.add_argument('--calib', default=None, help='mặc định theo cỡ (xem int8_sim.default_dirs)')
-    ap.add_argument('--test', default=None, help='mặc định theo cỡ (xem int8_sim.default_dirs)')
+    ap.add_argument('--calib', default=None, help='default by size (see int8_sim.default_dirs)')
+    ap.add_argument('--test', default=None, help='default by size (see int8_sim.default_dirs)')
     ap.add_argument('--zip', default=None)
     a = ap.parse_args()
     if bool(a.run) == bool(a.weights):
-        raise SystemExit('cần đúng một trong --run và --weights')
+        raise SystemExit('exactly one of --run and --weights is required')
     w, h = a.w, a.h
     src = a.run or a.weights
     a.calib = a.calib or sim.default_dirs(w, h)[0]
@@ -39,14 +39,14 @@ def main():
     out = a.out
     info = json.load(open(f'{out}/export_info.json'))
     sm = json.load(open(f'{out}/int8_sim_summary.json'))
-    assert info['run'] == src, f'{out} được tạo từ {info["run"]}, không phải {src}: chạy int8_sim.py trước'
-    assert info['arch'] == a.arch, f'{out} được tạo với --arch {info["arch"]}, không phải {a.arch}'
-    assert (info.get('w', 320), info.get('h', 160)) == (w, h), f'{out} được tạo ở cỡ {info.get("w", 320)}x{info.get("h", 160)}, không phải {w}x{h}'
+    assert info['run'] == src, f'{out} was created from {info["run"]}, not {src}: run int8_sim.py first'
+    assert info['arch'] == a.arch, f'{out} was created with --arch {info["arch"]}, not {a.arch}'
+    assert (info.get('w', 320), info.get('h', 160)) == (w, h), f'{out} was created at size {info.get("w", 320)}x{info.get("h", 160)}, not {w}x{h}'
     path = f'{out}/{info["arch"]}_c4_{w}x{h}.onnx'
     net = Net(path)
     S, L = build(net, calibrate(net, a.calib, hw=(h, w)), a.method)
     sess = ort.InferenceSession(path, providers=['CPUExecutionProvider'])
-    qshape = [int(v) for v in sess.run(None, {'image': np.zeros((1, 3, h, w), np.float32)})[0].shape]   # (1, 4, hq, wq): đo từ ONNX
+    qshape = [int(v) for v in sess.run(None, {'image': np.zeros((1, 3, h, w), np.float32)})[0].shape]   # (1, 4, hq, wq): measured from the ONNX
     assert qshape == [1, 4] + list(info.get('logit_hw', qshape[2:])), (qshape, info.get('logit_hw'))
 
     ops, arrs, ci = [], {}, 0
@@ -66,31 +66,31 @@ def main():
         elif n.op_type == 'Concat':
             ops.append({'op': 'concat', 'ins': list(n.input), 'out': o})
     meta = dict(
-        model=f'{info["arch"]} 4 lớp, {info["run"]}, epoch {info["epoch"]} (FP32), {info["gmac"]} GMAC' + ('' if (w, h) == (320, 160) else f', cỡ vào {w}x{h}'),
-        calibration=f'{a.method} trên ảnh trong {a.calib}',
+        model=f'{info["arch"]} 4 classes, {info["run"]}, epoch {info["epoch"]} (FP32), {info["gmac"]} GMAC' + ('' if (w, h) == (320, 160) else f', input size {w}x{h}'),
+        calibration=f'{a.method} on the images in {a.calib}',
         input=dict(name='image', scale=float(S('image')), shape=[1, 3, h, w], dtype='int8',
-                   quantize='q = clip(floor(x/scale + 0.5), -127, 127), x = (RGB - mean) / std (xem preprocess_spec.json)'),
+                   quantize='q = clip(floor(x/scale + 0.5), -127, 127), x = (RGB - mean) / std (see preprocess_spec.json)'),
         output=dict(name='logits_quarter', scale=float(S('logits_quarter')), shape=qshape, dtype='int8',
                     classes=sim.CLASSES, dequantize='logit = q * scale'),
         ops=ops,
-        assumptions=['activation đối xứng, zero-point 0; sau ReLU nằm trong [0, 127]', 'trọng số đối xứng theo kênh trong [-127, 127]',
-                     'bias INT32, thang s_in * s_w[kênh]',
-                     'tái lượng tử: y = (acc * M0 + 2^(shift-1)) >> shift, M0 trong [2^30, 2^31], kẹp [0,127] (sau ReLU) hoặc [-127,127]',
-                     'bộ tích lũy đủ rộng (mô phỏng bằng số nguyên 64 bit)',
-                     'MaxPool, Resize nearest x2, Concat chạy trực tiếp trên số nguyên; các tensor liên quan chung thang đo',
-                     'CHƯA xác nhận chi tiết Y6 với TV2'])
+        assumptions=['symmetric activations, zero-point 0; after ReLU they lie in [0, 127]', 'symmetric per-channel weights in [-127, 127]',
+                     'INT32 bias, scale s_in * s_w[channel]',
+                     'requantization: y = (acc * M0 + 2^(shift-1)) >> shift, M0 in [2^30, 2^31], clamped to [0,127] (after ReLU) or [-127,127]',
+                     'accumulator wide enough (simulated with 64-bit integers)',
+                     'MaxPool, nearest x2 Resize and Concat run directly on integers; the tensors involved share one scale',
+                     'Y6 details NOT yet confirmed with TV2'])
     np.savez_compressed(f'{out}/int8_model.npz', **arrs)
     json.dump(meta, open(f'{out}/int8_meta.json', 'w'), indent=1, ensure_ascii=False)
     if (w, h) == (320, 160):
         shutil.copy('handoff_s3a_v2/preprocess_spec.json', f'{out}/preprocess_spec.json')
-    else:     # cùng tiền xử lý, chỉ đổi cỡ resize; mô tả đầu ra 4 lớp
+    else:     # same preprocessing, only the resize size changes; describes the 4-class output
         spec = json.load(open('handoff_s3a_v2/preprocess_spec.json'))
         spec['resize'].update(size_wh=[w, h], scale_x=1280 / w, scale_y=600 / h)
         spec['onnx_output'] = dict(name='logits_quarter', shape=qshape, classes={str(i): c for i, c in enumerate(sim.CLASSES)})
-        spec['postprocess_reference'] = f'bilinear upsample align_corners=False to {h}x{w} (h x w), then argmax; IoU báo ở lưới 320x160 sau khi thu nhỏ nearest (iou_320)'
+        spec['postprocess_reference'] = f'bilinear upsample align_corners=False to {h}x{w} (h x w), then argmax; IoU reported on the 320x160 grid after nearest downscaling (iou_320)'
         spec['checkpoint'] = f'{src} (epoch {info["epoch"]})'
         json.dump(spec, open(f'{out}/preprocess_spec.json', 'w'), indent=1, ensure_ascii=False)
-    print(ci, 'lớp conv |', len(ops), 'bước | thang vào', meta['input']['scale'], '| thang ra', meta['output']['scale'], flush=True)
+    print(ci, 'conv layers |', len(ops), 'steps | input scale', meta['input']['scale'], '| output scale', meta['output']['scale'], flush=True)
 
     g, lgq, fp = {}, [], []
     for k in range(100):
@@ -113,47 +113,47 @@ def main():
     nm = sim.CLASSES
     rows = '\n'.join(f'| {k} | ' + ' | '.join(f'{v:.4f}' for v in sm[k]['iou']) + f' | {sm[k]["road"]:.4f} |' for k in ['fp32', 'max', 'pct'])
     lt = pd.read_csv(f'{out}/layer_table.csv')
-    t_max = max(int((lt.cout * lt.hout * lt.wout).max()), 3 * h * w)          # tensor lớn nhất (INT8, byte)
+    t_max = max(int((lt.cout * lt.hout * lt.wout).max()), 3 * h * w)          # largest tensor (INT8, bytes)
     lb_max = int(lt.lb.max())
     kmax = lt.loc[(lt.cin * lt.k * lt.k).idxmax()]
-    bound = int(np.ceil(np.log2(int(kmax.cin) * int(kmax.k) ** 2 * 127 * 127 + 1))) + 1   # cận trên bit có dấu, chưa tính bias
+    bound = int(np.ceil(np.log2(int(kmax.cin) * int(kmax.k) ** 2 * 127 * 127 + 1))) + 1   # upper bound on signed bits, bias not counted
     hd = (w, h) != (320, 160)
     agree = sm[a.method]['agree']; agree3 = sm[a.method].get('agree_320', agree)
-    agree_txt = f', {agree3:.4f} ở lưới 320x160 (sau khi thu nhỏ nearest)' if hd else ''
-    ctx = (f'- Cỡ vào {w}x{h}: IoU trong bảng là IoU ở lưới 320x160 (logit INT8, bilinear lên {w}x{h}, argmax, thu nhỏ nearest), cùng cách tính `iou_320` của train_v3.py.\n' if hd else '')
-    extra = (f'7. IP có nhận đầu vào {w}x{h} không (E3)? Tensor lớn nhất {t_max / 2**20:.2f} MiB (INT8) có nằm trên chip không, hay đi qua DDR? Line buffer lớn nhất {lb_max} byte.\n'
-             f'8. Gói dùng crop (0, 0, 1280, 600) rồi resize về {w}x{h}; Y2 từng yêu cầu khung HD đầy đủ. Nếu IP bắt buộc nhận khung đầy đủ thì AI phải huấn luyện lại.\n') if hd else ''
-    readme = f"""# Gói bàn giao S3b (bản dựng thử): {info['arch']} 4 lớp, INT8, AI -> FPGA
+    agree_txt = f', {agree3:.4f} on the 320x160 grid (after nearest downscaling)' if hd else ''
+    ctx = (f'- Input size {w}x{h}: the IoU in the table is the IoU on the 320x160 grid (INT8 logits, bilinear up to {w}x{h}, argmax, nearest downscale), computed like `iou_320` in train_v3.py.\n' if hd else '')
+    extra = (f'7. Does the IP accept a {w}x{h} input (E3)? Does the largest tensor, {t_max / 2**20:.2f} MiB (INT8), fit on chip, or does it go through DDR? Largest line buffer: {lb_max} bytes.\n'
+             f'8. The pack uses crop (0, 0, 1280, 600) then resize to {w}x{h}; Y2 once asked for the full HD frame. If the IP must take the full frame, the AI side has to retrain.\n') if hd else ''
+    readme = f"""# S3b hand-off pack (trial build): {info['arch']} 4 classes, INT8, AI -> FPGA
 
-**Trạng thái: bản dựng thử để kiểm tra phần cứng, CHƯA phải mô hình cuối.** Mô phỏng INT8 dựa trên giả định mặc định cho Y6 (xem `int8_meta.json`, mục `assumptions`),
-chưa xác nhận chi tiết với FPGA. Bản tham chiếu số nguyên sẽ chỉnh lại khi có câu trả lời.
+**Status: a trial build for hardware checking, NOT yet the final model.** The INT8 simulation relies on the default assumptions for Y6 (see `int8_meta.json`, the `assumptions` entry),
+not yet confirmed in detail with the FPGA. The integer reference will be adjusted once there are answers.
 
-## Nội dung
-- `{info['arch']}_c4_{w}x{h}.onnx`, `layer_table.csv`: mô hình FP32 (BN đã gộp) và bảng lớp ({info['gmac']} GMAC; {ci} conv, lớp cuối cout=4). Nguồn: `{info['run']}`, epoch {info['epoch']}.
-- `int8_model.npz`, `int8_meta.json`: trọng số INT8 theo kênh, bias INT32, M0, shift, thang đo; chương trình từng bước.
-- `golden_int8.npz`, `test_int8_logits_quarter.npy`: giá trị tham chiếu số nguyên ({N_GOLD} ảnh đủ các lớp; logit cuối của 100 ảnh test, dùng ảnh trong `{a.test}`).
-- `int8_ref.py`: bản tham chiếu chỉ NumPy (đọc cỡ từ `int8_meta.json`). Chạy `python int8_ref.py`, kết quả mong đợi: `KET QUA: DAT`.
-- `int8_layers_{a.method}.csv`: thang, M0, shift và số bit tích lũy cần cho từng lớp (trên 408 ảnh test).
-- Tiền xử lý: `preprocess_spec.json`. Ảnh hiệu chuẩn: `{a.calib}` (không nằm trong gói).
+## Contents
+- `{info['arch']}_c4_{w}x{h}.onnx`, `layer_table.csv`: the FP32 model (BN folded) and the layer table ({info['gmac']} GMAC; {ci} conv, last layer cout=4). Source: `{info['run']}`, epoch {info['epoch']}.
+- `int8_model.npz`, `int8_meta.json`: per-channel INT8 weights, INT32 bias, M0, shift, scales; the step-by-step program.
+- `golden_int8.npz`, `test_int8_logits_quarter.npy`: integer reference values ({N_GOLD} images covering all classes; final logits of 100 test images, using the images in `{a.test}`).
+- `int8_ref.py`: NumPy-only reference (reads the size from `int8_meta.json`). Run `python int8_ref.py`, expected result: `RESULT: PASS`.
+- `int8_layers_{a.method}.csv`: scale, M0, shift and the accumulator bits needed for each layer (over the 408 test images).
+- Preprocessing: `preprocess_spec.json`. Calibration images: `{a.calib}` (not in the pack).
 
-## Độ chính xác (408 ảnh test có nhãn, một mô hình, hiệu chuẩn {a.method})
-| | {' | '.join(nm)} | IoU đường |
+## Accuracy (408 labeled test images, one model, calibration {a.method})
+| | {' | '.join(nm)} | road IoU |
 |---|---|---|---|---|---|
 {rows}
 
-{ctx}- Độ trùng pixel INT8 so với FP32 ({a.method}): {agree:.4f} ở lưới {w}x{h}{agree_txt}.
+{ctx}- INT8 pixel agreement with FP32 ({a.method}): {agree:.4f} on the {w}x{h} grid{agree_txt}.
 
-## Thang đầu vào và đầu ra
-- Đầu vào: `q = clip(floor(x/{meta['input']['scale']:.6g} + 0.5), -127, 127)`, x là ảnh đã chuẩn hóa mean/std; hình dạng 1x3x{h}x{w}.
-- Đầu ra: logit INT8 (1x4x{qshape[2]}x{qshape[3]}), `logit = q * {meta['output']['scale']:.6g}`. A53 nhân thang này rồi phóng bilinear lên {w}x{h} (rộng x cao) và chọn lớp.
+## Input and output scales
+- Input: `q = clip(floor(x/{meta['input']['scale']:.6g} + 0.5), -127, 127)`, x is the mean/std-normalized image; shape 1x3x{h}x{w}.
+- Output: INT8 logits (1x4x{qshape[2]}x{qshape[3]}), `logit = q * {meta['output']['scale']:.6g}`. The A53 multiplies by this scale, then upsamples bilinearly to {w}x{h} (width x height) and picks the class.
 
-## Câu hỏi cho FPGA (chi tiết Y6)
-1. Activation có zero-point không, có dấu hay không dấu sau ReLU, kẹp [0, 127] hay [0, 255]?
-2. Bộ tích lũy bao nhiêu bit, tràn thì xử lý thế nào? (Trên dữ liệu thật cần {sm[a.method]['max_acc_bits']} bit có dấu; cận trên tính tay cho lớp {int(kmax.cin)} kênh vào là {bound} bit có dấu, chưa tính bias.)
-3. Bias bao nhiêu bit, theo thang nào? M0 bao nhiêu bit, shift trong khoảng nào, công thức làm tròn half-up cụ thể?
-4. Concat khớp thang thế nào? MaxPool và Resize chạy trên số nguyên không đổi thang?
-5. IP có đệm kênh lớp cuối (cout=4) và lớp đầu (cin=3) lên bội 16 không?
-6. Đầu ra IP là INT8 hay INT32 trước bước tái lượng tử cuối?
+## Questions for the FPGA (Y6 details)
+1. Does the activation have a zero-point, signed or unsigned after ReLU, clamped to [0, 127] or [0, 255]?
+2. How many accumulator bits, and what happens on overflow? (On real data {sm[a.method]['max_acc_bits']} signed bits are needed; the hand-computed upper bound for the layer with {int(kmax.cin)} input channels is {bound} signed bits, bias not counted.)
+3. How many bits for the bias, and on which scale? How many bits for M0, what range for the shift, what exact half-up rounding formula?
+4. How is the Concat scale matched? Do MaxPool and Resize run on integers without changing the scale?
+5. Does the IP pad the last layer's channels (cout=4) and the first layer's (cin=3) up to a multiple of 16?
+6. Is the IP output INT8 or INT32 before the final requantization step?
 {extra}"""
     open(f'{out}/README.md', 'w', encoding='utf-8').write(readme)
     shutil.rmtree(f'{out}/__pycache__', ignore_errors=True)
@@ -165,7 +165,7 @@ chưa xác nhận chi tiết với FPGA. Bản tham chiếu số nguyên sẽ ch
                 man[os.path.relpath(p, out)] = {'bytes': os.path.getsize(p), 'sha256': sha(p)}
     json.dump(man, open(f'{out}/MANIFEST.json', 'w'), indent=1)
     zp = shutil.make_archive(a.zip or out + '_v1', 'zip', out)
-    print(len(man), 'tập tin | zip', zp, round(os.path.getsize(zp) / 1e6, 1), 'MB')
+    print(len(man), 'files | zip', zp, round(os.path.getsize(zp) / 1e6, 1), 'MB')
 
 
 if __name__ == '__main__':

@@ -1,5 +1,5 @@
 {
- "_comment": "Tiền xử lý cho B2 (fsnet_m_p1s5, 640x320). Mặc định = quy tắc lúc huấn luyện (make_hd_pilot.py). int8_meta tính từ --root.",
+ "_comment": "Preprocessing for B2 (fsnet_m_p1s5, 640x320). Default = the training rule (make_hd_pilot.py). int8_meta is resolved from --root.",
  "frame_wh": [
   1280,
   720

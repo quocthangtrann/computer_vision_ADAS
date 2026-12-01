@@ -1,117 +1,117 @@
-# Giao diện kết quả nhận thức `perception_v0`
+# The `perception_v0` perception result interface
 
-Đọc giả: TV3 (điều khiển, nhúng) và TV2 (FPGA). Mã nguồn: `runtime/types.py` (`pack`, `unpack`), kiểm ở `tests/test_packet.py`.
-Trạng thái: **bản nháp v0**, chưa thống nhất với TV3 (S0). Đổi bố cục thì tăng `version`.
+Audience: TV3 (control, embedded) and TV2 (FPGA). Source code: `runtime/types.py` (`pack`, `unpack`), checked in `tests/test_packet.py`.
+Status: **draft v0**, not yet agreed with TV3 (S0). If the layout changes, increase `version`.
 
-## 1. Bốn tầng kết quả
+## 1. The four result tiers
 
-| Tầng | Nội dung | Kiểu | Cỡ với mô hình B | Có trong gói |
+| Tier | Content | Type | Size with model B | In the packet |
 |---|---|---|---|---|
-| 0 | Logit đầu ra của mạng, kèm thang: `logit = q * scale` | int8 (4, 40, 80) + float32 | 12.800 byte | tùy chọn |
-| 1 | Mặt nạ lớp ở lưới ảnh vào của mạng: 0 không đường, 1 đường không thuộc ta, 2 làn đang đi, 3 làn kề | uint8 (320, 640) | 204.800 byte | tùy chọn |
-| 2 | Tọa độ pixel khung camera: N cột khoảng trống, M hàng mẫu của làn đang đi | float32 + cờ uint8 | 424 byte (N = 32, M = 8) | luôn có |
-| 3 | Như tầng 2 nhưng ở hệ xe, đơn vị cm | float32 + cờ uint8 | 424 byte | luôn có, **hiện để trống** |
+| 0 | Network output logits with a scale: `logit = q * scale` | int8 (4, 40, 80) + float32 | 12,800 bytes | optional |
+| 1 | Class mask on the network input grid: 0 not road, 1 road not ours, 2 ego lane, 3 adjacent lane | uint8 (320, 640) | 204,800 bytes | optional |
+| 2 | Camera-frame pixel coordinates: N free-space columns, M sample rows of the ego lane | float32 + uint8 flags | 424 bytes (N = 32, M = 8) | always |
+| 3 | Like tier 2 but in the vehicle frame, in cm | float32 + uint8 flags | 424 bytes | always, **currently empty** |
 
-Tầng 3 cần hiệu chuẩn webcam (S4). Chưa có S4 thì mọi giá trị tầng 3 là NaN, mọi cờ bằng 0, và bit `TIER3_CALIBRATED` của gói bằng 0.
+Tier 3 needs the webcam calibration (S4). Without S4, every tier-3 value is NaN, every flag is 0, and the packet's `TIER3_CALIBRATED` bit is 0.
 
-### Hệ tọa độ pixel khung (tầng 2)
-- Gốc ở góc trên trái khung camera (B: 1280 x 720). x tăng sang phải, y tăng xuống dưới. Tâm pixel nằm ở số nguyên, như OpenCV: pixel i phủ đoạn [i − 0,5; i + 0,5].
-- Mạng chỉ thấy vùng cắt (0, 0, 1280, 600), resize về 640 x 320. Các hàng 600 đến 719 của khung (sát mũi xe) **không được nhìn thấy**.
-- Đổi từ lưới mạng sang khung: `x_khung = x0 + (x_lưới + 0,5) * cw / gw − 0,5`, tương tự cho y. Với B: `x = 2 * x_lưới + 0,5`, `y = 1,875 * y_lưới + 0,4375`.
-  Ma trận 3 x 3 nằm ở `Prepared.grid_to_frame`; trong gói, các khối tầng 0 và 1 có kèm ma trận affine 2 x 3 của riêng chúng.
+### Frame pixel coordinate system (tier 2)
+- The origin is at the top-left corner of the camera frame (B: 1280 x 720). x increases to the right, y increases downwards. Pixel centers are at integers, as in OpenCV: pixel i covers the interval [i − 0.5, i + 0.5].
+- The network only sees the crop region (0, 0, 1280, 600), resized to 640 x 320. Frame rows 600 to 719 (right at the hood) are **not seen**.
+- Converting from the network grid to the frame: `x_frame = x0 + (x_grid + 0.5) * cw / gw − 0.5`, and likewise for y. For B: `x = 2 * x_grid + 0.5`, `y = 1.875 * y_grid + 0.4375`.
+  The 3 x 3 matrix is in `Prepared.grid_to_frame`; inside the packet, the tier-0 and tier-1 blocks each carry their own 2 x 3 affine matrix.
 
-### Tầng 2: ý nghĩa từng trường
-Cột i (i = 0..N−1, từ trái sang phải; tâm cột trên lưới ở `x = (i + 0,5) * W / N`):
-- `col_x[i]`: x của cột (pixel khung).
-- `col_y[i]`: mép trên của đoạn "đi được" liên tục tính từ đáy vùng cắt lên. Đây là ranh giới giữa pixel đi được cao nhất và pixel không đi được ngay trên nó.
-  Mặc định "đi được" là lớp 2 hoặc 3. Bit `DRIVABLE_CLASS1` của gói bằng 1 nghĩa là có tính cả lớp 1.
-- `col_flags[i]`: bit 0 `VALID` (pixel đáy của cột đi được); bit 1 `REACHES_TOP` (đi được tới hàng trên cùng của vùng cắt, nên khoảng trống thật có thể xa hơn và `col_y` chỉ là cận).
+### Tier 2: meaning of each field
+Column i (i = 0..N−1, left to right; the column center on the grid is at `x = (i + 0.5) * W / N`):
+- `col_x[i]`: the x of the column (frame pixels).
+- `col_y[i]`: the top edge of the continuous "drivable" run counted from the bottom of the crop region upwards. This is the boundary between the highest drivable pixel and the non-drivable pixel directly above it.
+  By default "drivable" is class 2 or 3. The packet's `DRIVABLE_CLASS1` bit set to 1 means class 1 is counted too.
+- `col_flags[i]`: bit 0 `VALID` (the bottom pixel of the column is drivable); bit 1 `REACHES_TOP` (drivable up to the top row of the crop region, so the real free space may extend farther and `col_y` is only a bound).
 
-Hàng k (k = 0 là hàng gần xe nhất, đi dần ra xa). Mặc định các hàng cách đều từ 98% đến 60% chiều cao lưới (B: hàng lưới 313 đến 191, tức y khung từ 587 đến 359):
-- `row_y[k]`: y của hàng (pixel khung).
-- `row_left[k]`, `row_right[k]`: mép trái và mép phải của làn đang đi, lấy theo ranh giới ngoài của đoạn lớp 2. `row_center[k]` là trung điểm của hai mép.
+Row k (k = 0 is the row nearest the vehicle, going progressively farther). By default the rows are evenly spaced from 98% to 60% of the grid height (B: grid rows 313 to 191, i.e. frame y from 587 to 359):
+- `row_y[k]`: the y of the row (frame pixels).
+- `row_left[k]`, `row_right[k]`: the left and right edges of the ego lane, taken at the outer boundaries of the class-2 run. `row_center[k]` is the midpoint of the two edges.
 - `row_flags[k]`:
 
-  | Bit | Tên | Ý nghĩa |
+  | Bit | Name | Meaning |
   |---|---|---|
-  | 0 | `LEFT` | mép trái hợp lệ (không chạm biên trái ảnh) |
-  | 1 | `RIGHT` | mép phải hợp lệ (không chạm biên phải ảnh) |
-  | 2 | `CENTER` | tâm hợp lệ (có cả hai mép) |
-  | 3 | `OBSTACLE` | trong làn có vùng lớp 0 (vật cản) kẹp giữa hai đoạn lớp 2; mép làn vẫn tính theo hai đầu ngoài |
-  | 4 | `FOUND` | hàng có pixel lớp 2 (kể cả khi mép chạm biên) |
+  | 0 | `LEFT` | left edge valid (does not touch the left image border) |
+  | 1 | `RIGHT` | right edge valid (does not touch the right image border) |
+  | 2 | `CENTER` | center valid (both edges present) |
+  | 3 | `OBSTACLE` | inside the lane, a class-0 region (obstacle) is sandwiched between two class-2 runs; the lane edges are still taken at the two outer ends |
+  | 4 | `FOUND` | the row has class-2 pixels (even if an edge touches the border) |
 
-- Khi có nhiều đoạn lớp 2 trên một hàng, đoạn được chọn như sau:
-  - hàng đầu (k = 0) chọn đoạn chứa trục xe (`ego_x_frac`, mặc định giữa ảnh) hoặc đoạn gần trục xe nhất;
-  - mỗi hàng sau chọn đoạn gần tâm của hàng ngay dưới nó nhất.
+- When a row has several class-2 runs, the run is chosen as follows:
+  - the first row (k = 0) picks the run that contains the vehicle axis (`ego_x_frac`, by default the middle of the image) or the run nearest to the vehicle axis;
+  - each following row picks the run nearest to the center of the row just below it.
 
-**Giá trị không hợp lệ là NaN. Luôn đọc cờ trước khi dùng giá trị.**
+**An invalid value is NaN. Always read the flag before using the value.**
 
-Chế độ hậu xử lý (`runtime/postprocess.py`): `standard` (bilinear lên lưới ảnh vào rồi chọn lớp), `fast` (chọn lớp ở lưới logit rồi lặp pixel), `half` và `quarter` (bilinear tới lưới ảnh vào chia 2 hoặc chia 4).
-Mọi chế độ đều xuất tọa độ tầng 2 bằng pixel khung; chế độ thưa chỉ khác sai số lấy mẫu (khoảng 4 hoặc 8 pixel khung theo chiều ngang) và kích thước mặt nạ tầng 1 (header `grid_w`, `grid_h`).
-Chế độ nào dùng thật còn chờ số đo trên ảnh thật (`30_eval`).
+Post-processing modes (`runtime/postprocess.py`): `standard` (bilinear up to the input grid, then pick the class), `fast` (pick the class on the logit grid, then repeat pixels), `half` and `quarter` (bilinear up to the input grid divided by 2 or by 4).
+Every mode outputs tier-2 coordinates in frame pixels; the coarse modes differ only in the sampling error (about 4 or 8 frame pixels horizontally) and in the size of the tier-1 mask (header `grid_w`, `grid_h`).
+Which mode is really used still waits for measurements on real images (`30_eval`).
 
-Tham số mặc định (32 cột, 8 hàng, 60% đến 98%, `merge_max_gap_frac` 0,5) nằm ở `config/pipeline_b.json` và **chưa chỉnh trên ảnh webcam thật**.
+The default parameters (32 columns, 8 rows, 60% to 98%, `merge_max_gap_frac` 0.5) are in `config/pipeline_b.json` and are **not yet tuned on real webcam images**.
 
-### Tầng 3 (dự kiến, chưa có số)
-- Hệ trục: gốc ở cản trước, giữa xe. `fwd` hướng ra trước, `lat` dương sang trái, đơn vị cm.
-- Các trường: `col_lat_cm`, `col_fwd_cm`, `col_flags` (cùng N cột với tầng 2); `row_fwd_cm`, `row_left_cm`, `row_right_cm`, `row_center_cm`, `row_flags` (cùng M hàng).
-- Các trường lấy từ tầng 2 qua homography mặt đất khi có S4. Hợp nhất với radar và siêu âm làm ở tầng sau, không làm trong gói này.
+### Tier 3 (planned, no numbers yet)
+- Axes: origin at the front bumper, in the middle of the vehicle. `fwd` points forward, `lat` is positive to the left, units cm.
+- Fields: `col_lat_cm`, `col_fwd_cm`, `col_flags` (the same N columns as tier 2); `row_fwd_cm`, `row_left_cm`, `row_right_cm`, `row_center_cm`, `row_flags` (the same M rows).
+- The fields are derived from tier 2 through a ground-plane homography once S4 exists. Fusion with radar and ultrasonic is done at a later layer, not in this packet.
 
-## 2. Bố cục gói nhị phân
+## 2. Binary packet layout
 
-Tất cả theo little-endian, không có đệm căn lề trong tiêu đề. Với C, đọc bằng `memcpy` hoặc `struct __attribute__((packed))`.
-Mỗi khối được đệm cho độ dài chia hết cho 4.
+Everything is little-endian, with no alignment padding in the header. In C, read it with `memcpy` or a `struct __attribute__((packed))`.
+Each block is padded so that its length is divisible by 4.
 
-### Tiêu đề (80 byte)
+### Header (80 bytes)
 
-| Offset | Cỡ | Trường | Kiểu | Ghi chú |
+| Offset | Size | Field | Type | Notes |
 |---|---|---|---|---|
 | 0 | 4 | magic | char[4] | `PERC` |
 | 4 | 2 | version | u16 | 0 |
 | 6 | 2 | header_size | u16 | 80 |
-| 8 | 4 | seq | u32 | số thứ tự khung, tăng 1 mỗi khung |
-| 12 | 8 | t_capture_ns | u64 | lúc chụp khung (`CLOCK_MONOTONIC`, ns) do nơi gọi truyền vào; không truyền thì là lúc bắt đầu xử lý |
-| 20 | 8 | t_publish_ns | u64 | lúc đóng gói (`CLOCK_MONOTONIC`, ns) |
-| 28 | 4 | flags | u32 | bit 0 có tầng 0; bit 1 có tầng 1; bit 2 tầng 3 đã hiệu chuẩn; bit 3 "đi được" tính cả lớp 1; bit 4 hậu xử lý KHÔNG phải bản chuẩn (`fast`, `half` hoặc `quarter`: tầng 2 tính trên lưới thưa hơn) |
-| 32 | 2 | frame_w | u16 | khung camera, B: 1280 |
+| 8 | 4 | seq | u32 | frame sequence number, +1 per frame |
+| 12 | 8 | t_capture_ns | u64 | the moment the frame was captured (`CLOCK_MONOTONIC`, ns), passed in by the caller; if not passed, the moment processing started |
+| 20 | 8 | t_publish_ns | u64 | the moment of packing (`CLOCK_MONOTONIC`, ns) |
+| 28 | 4 | flags | u32 | bit 0 has tier 0; bit 1 has tier 1; bit 2 tier 3 calibrated; bit 3 "drivable" counts class 1; bit 4 post-processing is NOT the standard variant (`fast`, `half` or `quarter`: tier 2 is computed on a coarser grid) |
+| 32 | 2 | frame_w | u16 | camera frame, B: 1280 |
 | 34 | 2 | frame_h | u16 | B: 720 |
-| 36 | 2 | grid_w | u16 | lưới dùng để tính tầng 2 (cũng là cỡ mặt nạ tầng 1), B: 640 ở bản chuẩn; `half` 320, `quarter` 160 |
-| 38 | 2 | grid_h | u16 | B: 320 ở bản chuẩn; `half` 160, `quarter` 80 |
+| 36 | 2 | grid_w | u16 | the grid used to compute tier 2 (also the size of the tier-1 mask), B: 640 in the standard variant; `half` 320, `quarter` 160 |
+| 38 | 2 | grid_h | u16 | B: 320 in the standard variant; `half` 160, `quarter` 80 |
 | 40 | 2 | n_cols | u16 | N |
 | 42 | 2 | n_rows | u16 | M |
-| 44 | 16 | model | char[16] | ASCII, đệm 0, ví dụ `fsnet_m_p1s5` |
-| 60 | 4 | payload_size | u32 | số byte thân (không gồm tiêu đề và CRC) |
-| 64 | 16 | t_pre_us, t_infer_us, t_post_us, t_tier2_us | u32 x 4 | thời gian từng khâu (µs) |
+| 44 | 16 | model | char[16] | ASCII, zero padded, e.g. `fsnet_m_p1s5` |
+| 60 | 4 | payload_size | u32 | number of body bytes (excluding the header and the CRC) |
+| 64 | 16 | t_pre_us, t_infer_us, t_post_us, t_tier2_us | u32 x 4 | time of each stage (µs) |
 
-### Thân
+### Body
 
-| Thứ tự | Trường | Kiểu | Số phần tử |
+| Order | Field | Type | Number of elements |
 |---|---|---|---|
-| 1 | tầng 2: col_x, col_y | f32 | N, N |
-| 2 | tầng 2: row_y, row_left, row_right, row_center | f32 | M, M, M, M |
-| 3 | tầng 3: col_lat_cm, col_fwd_cm | f32 | N, N |
-| 4 | tầng 3: row_fwd_cm, row_left_cm, row_right_cm, row_center_cm | f32 | M x 4 |
-| 5 | cờ: col_flags tầng 2, row_flags tầng 2, col_flags tầng 3, row_flags tầng 3 | u8 | N, M, N, M (+ đệm tới bội 4) |
-| 6 | (nếu flags bit 0) tầng 0: scale f32, c u16, h u16, w u16, dự phòng u16, affine 2 x 3 f32, rồi q int8 [c][h][w] | | 36 + c·h·w byte (+ đệm) |
-| 7 | (nếu flags bit 1) tầng 1: h u16, w u16, affine 2 x 3 f32, rồi m u8 [h][w] | | 28 + h·w byte (+ đệm) |
+| 1 | tier 2: col_x, col_y | f32 | N, N |
+| 2 | tier 2: row_y, row_left, row_right, row_center | f32 | M, M, M, M |
+| 3 | tier 3: col_lat_cm, col_fwd_cm | f32 | N, N |
+| 4 | tier 3: row_fwd_cm, row_left_cm, row_right_cm, row_center_cm | f32 | M x 4 |
+| 5 | flags: tier-2 col_flags, tier-2 row_flags, tier-3 col_flags, tier-3 row_flags | u8 | N, M, N, M (+ padding to a multiple of 4) |
+| 6 | (if flags bit 0) tier 0: scale f32, c u16, h u16, w u16, reserved u16, affine 2 x 3 f32, then q int8 [c][h][w] | | 36 + c·h·w bytes (+ padding) |
+| 7 | (if flags bit 1) tier 1: h u16, w u16, affine 2 x 3 f32, then m u8 [h][w] | | 28 + h·w bytes (+ padding) |
 
-### Đuôi
-- CRC32 (u32), là `zlib.crc32` (đa thức 0x04C11DB7, giống Ethernet), tính trên toàn bộ tiêu đề và thân.
+### Trailer
+- CRC32 (u32), which is `zlib.crc32` (polynomial 0x04C11DB7, same as Ethernet), computed over the whole header and body.
 
-### Kích thước gói (N = 32, M = 8)
+### Packet size (N = 32, M = 8)
 
-| Nội dung | Byte |
+| Content | Bytes |
 |---|---|
-| Tầng 2 + tầng 3 (mặc định) | **932** |
-| + tầng 0 (logit 4 x 40 x 80) | 13.768 |
-| + tầng 1 (mặt nạ 320 x 640) | 205.760 |
-| cả hai | 218.596 |
+| Tier 2 + tier 3 (default) | **932** |
+| + tier 0 (logits 4 x 40 x 80) | 13,768 |
+| + tier 1 (mask 320 x 640) | 205,760 |
+| both | 218,596 |
 
-Tổng quát: `80 + 8·(2N + 4M) + 2(N + M) + đệm + 4`.
+In general: `80 + 8·(2N + 4M) + 2(N + M) + padding + 4`.
 
-## 3. Điều chưa thống nhất hoặc chưa đo
-- Kênh truyền tới TV3 (UDP, UART hay bộ nhớ chung) và tần số khung: chưa chốt. Với UART, gói 932 byte ở 921.600 baud mất khoảng 10 ms.
-- Đồng hồ chung cho `t_capture_ns` giữa camera, radar và siêu âm: chưa chốt.
-- Tầng 3: chờ S4 (hiệu chuẩn webcam, homography mặt đất).
-- Chế độ hậu xử lý và cách resize mặc định: chưa chọn, chờ `30_eval` cell 4 (tiêu chí đặt trước ghi trong `CLAUDE.md`). Gói phải khai báo chế độ qua cờ bit 4 và `grid_w`, `grid_h`.
-- Ngưỡng độ trễ: chưa đặt. Thời gian từng khâu trên A53 chưa đo; số đo trên CPU Colab hoặc PC không đại diện cho board.
+## 3. Open points and what has not been measured
+- The channel to TV3 (UDP, UART or shared memory) and the frame rate: not decided. With UART, the 932-byte packet at 921,600 baud takes about 10 ms.
+- A common clock for `t_capture_ns` across the camera, radar and ultrasonic: not decided.
+- Tier 3: waits for S4 (webcam calibration, ground-plane homography).
+- Post-processing mode and the default resize method: not chosen, waiting for `30_eval` cell 4 (the pre-registered criteria are recorded in `CLAUDE.md`). The packet must declare the mode through flag bit 4 and `grid_w`, `grid_h`.
+- Latency threshold: not set. The per-stage times on the A53 have not been measured; numbers on a Colab CPU or a PC do not represent the board.

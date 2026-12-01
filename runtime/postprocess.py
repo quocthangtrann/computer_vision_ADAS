@@ -1,26 +1,26 @@
-"""Hậu xử lý phía board: logit (INT8 kèm thang, hoặc số thực) -> mặt nạ 4 lớp -> tầng 2 (tọa độ pixel khung camera).
+"""Board-side post-processing: logits (INT8 with a scale, or floats) -> 4-class mask -> tier 2 (camera-frame pixel coordinates).
 
-Bản chuẩn (mode "standard"), khớp cách train_v3.py / int8_sim.py đánh giá:
-  logit float32 = q * scale -> phóng bilinear align_corners=False lên lưới ảnh vào của mạng (B: 320 x 640) -> argmax theo lớp.
-  upsample_bilinear() viết lại F.interpolate(mode='bilinear', align_corners=False) bằng NumPy float32, cùng thứ tự phép tính
-  (ngang trước: t = x0*w0 + x1*w1; rồi dọc: t0*h0 + t1*h1). Mức trùng với torch đo ở tests/test_postprocess.py.
-Bản nhanh (mode "fast"): argmax thẳng trên lưới logit (B: 40 x 80) bằng số nguyên, không phóng bilinear; mặt nạ lặp pixel
-  (nearest) lên lưới ảnh vào để tầng 2 lấy mẫu đúng các hàng, cột như bản chuẩn.
-  fast_deviation() báo mức lệch (pixel mặt nạ và tọa độ tầng 2) so với bản chuẩn.
-Lưới thưa (mode "half", "quarter"): cùng phép bilinear + argmax như bản chuẩn nhưng chỉ phóng tới lưới ảnh vào chia 2 (B: 160 x 320)
-  hoặc chia 4 (B: 80 x 160): ít pixel hơn 4 lần hoặc 16 lần. Tầng 2 tính ngay trên lưới thưa với ma trận lưới -> khung của lưới đó,
-  nên tọa độ vẫn là pixel khung; sai số lấy mẫu tối đa một pixel của lưới thưa (B: khoảng 4 hoặc 8 pixel khung theo chiều ngang).
-  Độ lệch so với bản chuẩn đo bằng tier2_deviation(); mức chấp nhận do người dùng đặt (xem runtime/eval_dataset.py).
+Standard variant (mode "standard"), matching how train_v3.py / int8_sim.py evaluate:
+  float32 logit = q * scale -> bilinear upsample (align_corners=False) to the network input grid (B: 320 x 640) -> per-pixel argmax over classes.
+  upsample_bilinear() rewrites F.interpolate(mode='bilinear', align_corners=False) in NumPy float32, with the same order of operations
+  (horizontal first: t = x0*w0 + x1*w1; then vertical: t0*h0 + t1*h1). The agreement with torch is measured in tests/test_postprocess.py.
+Fast variant (mode "fast"): argmax directly on the logit grid (B: 40 x 80) with integers, no bilinear upsample; the mask is pixel-repeated
+  (nearest) up to the input grid so that tier 2 samples the same rows and columns as the standard variant.
+  fast_deviation() reports the deviation (mask pixels and tier-2 coordinates) from the standard variant.
+Coarse-grid variants (modes "half", "quarter"): the same bilinear + argmax as the standard variant but only upsampled to the input grid divided by 2 (B: 160 x 320)
+  or by 4 (B: 80 x 160): 4 or 16 times fewer pixels. Tier 2 is computed directly on the coarse grid with that grid's grid -> frame matrix,
+  so coordinates are still frame pixels; the sampling error is at most one coarse-grid pixel (B: about 4 or 8 frame pixels horizontally).
+  The deviation from the standard variant is measured with tier2_deviation(); the acceptable level is set by the user (see runtime/eval_dataset.py).
 
-Tầng 2 (compute_tier2):
-  - N cột cách đều trên lưới (tâm cột i ở x = (i + 0.5) * W / N). Mỗi cột: đếm từ hàng đáy lên các pixel "đi được" LIÊN TỤC
-    (lớp 2 hoặc 3; tùy chọn tính cả lớp 1). col_y = mép trên của đoạn đó. Pixel đáy không đi được -> cờ hợp lệ 0.
-  - M hàng mẫu cách đều giữa row_bottom_frac và row_top_frac của chiều cao lưới (k = 0 là hàng gần xe nhất).
-    Mỗi hàng: các đoạn lớp 2 (làn đang đi). Hai đoạn kẹp giữa một khoảng TOÀN lớp 0 (vật cản trong làn) và khoảng đó
-    không rộng quá merge_max_gap_frac * W thì gộp lại, đặt cờ ROW_OBSTACLE. Chọn đoạn chứa (hoặc gần nhất) vị trí tham chiếu:
-    hàng đầu dùng trục xe ego_x_frac * W, các hàng sau dùng tâm của hàng ngay dưới (bám làn từ gần ra xa).
-    Mép trái/phải là ranh giới ngoài của đoạn; mép chạm biên ảnh thì không hợp lệ; tâm chỉ hợp lệ khi cả hai mép hợp lệ.
-Mọi tham số mặc định CHƯA chỉnh trên ảnh thật (cần hiệu chuẩn webcam S4).
+Tier 2 (compute_tier2):
+  - N evenly spaced columns on the grid (the center of column i is at x = (i + 0.5) * W / N). For each column, count from the bottom row upwards the CONTINUOUS
+    "drivable" pixels (class 2 or 3; optionally class 1 too). col_y = the top edge of that run. If the bottom pixel is not drivable -> validity flag 0.
+  - M evenly spaced sample rows between row_bottom_frac and row_top_frac of the grid height (k = 0 is the row nearest the vehicle).
+    For each row: the class-2 runs (ego lane). Two runs sandwiching a gap that is ALL class 0 (obstacle in the lane), where the gap is
+    no wider than merge_max_gap_frac * W, are merged and the ROW_OBSTACLE flag is set. The run containing (or nearest to) the reference position is chosen:
+    the first row uses the vehicle axis ego_x_frac * W, the following rows use the center of the row just below (following the lane from near to far).
+    The left/right edges are the outer boundaries of the run; an edge touching the image border is not valid; the center is valid only when both edges are valid.
+All default parameters are NOT yet tuned on real images (they need the webcam calibration S4).
 """
 from dataclasses import dataclass
 
@@ -31,12 +31,12 @@ from runtime.preprocess import apply
 
 
 def _lin(in_size, out_size):
-    """Chỉ số và trọng số nội suy tuyến tính như torch (align_corners=False), tính bằng float32."""
+    """Linear interpolation indices and weights like torch (align_corners=False), computed in float32."""
     scale = np.float32(in_size) / np.float32(out_size)
     d = np.arange(out_size, dtype=np.float32)
     src = scale * (d + np.float32(0.5)) - np.float32(0.5)
     src = np.maximum(src, np.float32(0))
-    i0 = src.astype(np.int64)                      # src >= 0 nên cắt phần lẻ = làm tròn xuống
+    i0 = src.astype(np.int64)                      # src >= 0, so truncating the fraction = rounding down
     l1 = np.clip(src - i0.astype(np.float32), np.float32(0), np.float32(1)).astype(np.float32)
     l0 = (np.float32(1) - l1).astype(np.float32)
     i1 = np.where(i0 < in_size - 1, i0 + 1, i0)
@@ -47,7 +47,7 @@ _LIN_CACHE = {}
 
 
 def upsample_bilinear(x, out_h, out_w):
-    """x: (C, h, w) float32 -> (C, out_h, out_w) float32, như F.interpolate(bilinear, align_corners=False)."""
+    """x: (C, h, w) float32 -> (C, out_h, out_w) float32, like F.interpolate(bilinear, align_corners=False)."""
     C, h, w = x.shape
     key = (h, w, out_h, out_w)
     if key not in _LIN_CACHE:
@@ -59,7 +59,7 @@ def upsample_bilinear(x, out_h, out_w):
 
 
 def argmax_classes(x):
-    """(C, H, W) -> (H, W) uint8; hòa thì lấy lớp nhỏ nhất (như torch.argmax và np.argmax)."""
+    """(C, H, W) -> (H, W) uint8; on a tie take the smallest class (like torch.argmax and np.argmax)."""
     return np.argmax(x, axis=0).astype(np.uint8)
 
 
@@ -70,14 +70,14 @@ def mask_standard(logits: T.Logits, out_h, out_w):
 
 
 def mask_fast(logits: T.Logits):
-    """argmax trên lưới logit. Với INT8: so thẳng q (thang chung mọi lớp nên cùng kết quả với q * scale)."""
+    """argmax on the logit grid. For INT8: compare q directly (one scale for every class, so the same result as q * scale)."""
     a = logits.q if logits.q is not None else logits.f
     a = a[0] if a.ndim == 4 else a
     return argmax_classes(a)
 
 
 def nearest_resize(m, out_h, out_w):
-    """Thu nhỏ/phóng nearest như F.interpolate(mode='nearest'): nguồn = floor(đích * vào / ra)."""
+    """Nearest down/up-scaling like F.interpolate(mode='nearest'): source = floor(destination * in / out)."""
     h, w = m.shape
     iy = np.minimum(np.floor(np.arange(out_h) * (h / out_h)).astype(np.int64), h - 1)
     ix = np.minimum(np.floor(np.arange(out_w) * (w / out_w)).astype(np.int64), w - 1)
@@ -100,7 +100,7 @@ class Tier2Config:
 
 
 def sample_rows(H, cfg: Tier2Config):
-    """Chỉ số hàng mẫu trên lưới cao H, phần tử 0 là hàng gần xe nhất (dưới cùng)."""
+    """Indices of the sample rows on a grid of height H; element 0 is the row nearest the vehicle (bottom)."""
     yb, yt = cfg.row_bottom_frac * (H - 1), cfg.row_top_frac * (H - 1)
     if cfg.n_rows == 1:
         return np.array([int(round(yb))])
@@ -112,13 +112,13 @@ def sample_cols(W, cfg: Tier2Config):
 
 
 def _runs(b):
-    """Các đoạn True liên tục của mảng bool 1 chiều: danh sách (đầu, cuối) tính cả hai đầu."""
+    """The continuous True runs of a 1-D bool array: a list of (start, end) with both ends included."""
     d = np.diff(np.concatenate([[0], b.astype(np.int8), [0]]))
     return list(zip(np.where(d == 1)[0], np.where(d == -1)[0] - 1))
 
 
 def lane_row(row, ref_x, max_gap):
-    """Một hàng mặt nạ -> (trái, phải, cờ) theo tọa độ lưới (ranh giới ngoài của đoạn), hoặc None nếu không có lớp 2."""
+    """One mask row -> (left, right, flags) in grid coordinates (the outer boundaries of the run), or None if there is no class 2."""
     runs = _runs(row == T.EGO_LANE)
     if not runs:
         return None
@@ -145,17 +145,17 @@ def lane_row(row, ref_x, max_gap):
 
 
 def compute_tier2(mask, g2f, cfg: Tier2Config = None) -> T.Tier2:
-    """mask (H, W) uint8 0..3 ở một lưới; g2f: ma trận 3x3 lưới -> khung. Trả về Tier2 theo pixel khung."""
+    """mask (H, W) uint8 0..3 on one grid; g2f: 3x3 grid -> frame matrix. Returns a Tier2 in frame pixels."""
     cfg = cfg or Tier2Config()
     H, W = mask.shape
     classes = (1, 2, 3) if cfg.drivable_include_class1 else (2, 3)
     drv = np.isin(mask, classes)
     xs = sample_cols(W, cfg)
-    col = drv[::-1, xs]                                   # từ đáy lên
+    col = drv[::-1, xs]                                   # from the bottom up
     bad = ~col
-    n_free = np.where(bad.any(0), bad.argmax(0), H)        # số hàng đi được liên tục từ đáy
+    n_free = np.where(bad.any(0), bad.argmax(0), H)        # number of rows continuously drivable from the bottom
     cf = np.where(n_free > 0, T.COL_VALID, 0) | np.where(n_free == H, T.COL_REACHES_TOP, 0)
-    yg = (H - n_free).astype(np.float64) - 0.5             # mép trên của pixel đi được cao nhất
+    yg = (H - n_free).astype(np.float64) - 0.5             # top edge of the highest drivable pixel
     cx, cy = apply(g2f, xs.astype(np.float64), yg)
     cy = np.where(n_free > 0, cy, np.nan)
 
@@ -182,7 +182,7 @@ def compute_tier2(mask, g2f, cfg: Tier2Config = None) -> T.Tier2:
                    ry.astype(np.float32), f(rl).astype(np.float32), f(rr).astype(np.float32), f(rc).astype(np.float32), rf)
 
 
-GRID_DIV = {'half': 2, 'quarter': 4}          # chế độ lưới thưa -> hệ số chia lưới ảnh vào
+GRID_DIV = {'half': 2, 'quarter': 4}          # coarse-grid mode -> divisor of the input grid
 MODES = ('standard', 'fast') + tuple(GRID_DIV)
 
 
@@ -194,16 +194,16 @@ class Postprocessor:
         self.t2 = Tier2Config.from_dict(cfg)
 
     def mask(self, logits, net_hw, g2f_net):
-        """Trả về (mặt nạ, ma trận lưới của mặt nạ -> khung).
-        standard: bilinear + argmax ở lưới ảnh vào của mạng. fast: argmax ở lưới logit rồi phóng nearest (lặp pixel) lên lưới ảnh vào,
-        nên tầng 2 lấy mẫu đúng các hàng, cột như bản chuẩn. half, quarter: bilinear + argmax ở lưới ảnh vào chia 2 hoặc chia 4."""
+        """Returns (mask, matrix from the mask grid -> frame).
+        standard: bilinear + argmax on the network input grid. fast: argmax on the logit grid then nearest upscale (pixel repeat) to the input grid,
+        so tier 2 samples the same rows and columns as the standard variant. half, quarter: bilinear + argmax on the input grid divided by 2 or by 4."""
         H, W = net_hw
         if self.mode == 'standard':
             return mask_standard(logits, H, W), g2f_net
         if self.mode == 'fast':
             return nearest_resize(mask_fast(logits), H, W), g2f_net
         d = GRID_DIV[self.mode]
-        assert H % d == 0 and W % d == 0, f'lưới {W}x{H} không chia hết cho {d}'
+        assert H % d == 0 and W % d == 0, f'grid {W}x{H} is not divisible by {d}'
         h, w = H // d, W // d
         return mask_standard(logits, h, w), logit_grid_to_frame(g2f_net, net_hw, (h, w))
 
@@ -212,7 +212,7 @@ class Postprocessor:
 
 
 def logit_grid_to_frame(g2f_net, net_hw, logit_hw):
-    """Ma trận lưới (h, w) bất kỳ phủ cùng vùng cắt -> khung, từ ma trận lưới ảnh vào -> khung. Dùng cho lưới logit và lưới thưa."""
+    """Matrix for any (h, w) grid covering the same crop region -> frame, derived from the input grid -> frame matrix. Used for the logit grid and the coarse grids."""
     H, W = net_hw
     h, w = logit_hw
     s_x, s_y = W / w, H / h
@@ -222,8 +222,8 @@ def logit_grid_to_frame(g2f_net, net_hw, logit_hw):
 
 
 def fast_deviation(logits, net_hw, g2f_net, cfg: Tier2Config = None):
-    """So bản nhanh với bản chuẩn trên một khung: tỉ lệ pixel trùng (ở lưới ảnh vào, bản nhanh phóng nearest) và
-    độ lệch tầng 2 (pixel khung) ở những phần tử hợp lệ cả hai bên."""
+    """Compare the fast variant with the standard one on one frame: fraction of agreeing pixels (on the input grid, the fast variant upscaled by nearest) and
+    the tier-2 deviation (frame pixels) over the elements valid on both sides."""
     cfg = cfg or Tier2Config()
     H, W = net_hw
     ms = mask_standard(logits, H, W)
@@ -235,7 +235,7 @@ def fast_deviation(logits, net_hw, g2f_net, cfg: Tier2Config = None):
 
 
 def tier2_deviation(a: T.Tier2, b: T.Tier2):
-    """Độ lệch tầng 2 giữa hai kết quả (pixel khung) ở những phần tử hợp lệ cả hai bên, và số phần tử hợp lệ ở bên này mà không ở bên kia."""
+    """Tier-2 deviation between two results (frame pixels) over the elements valid on both sides, and the number of elements valid on one side but not the other."""
     out = {}
     v = (a.col_flags & T.COL_VALID) & (b.col_flags & T.COL_VALID) > 0
     out['col_y_absdiff_px'] = np.abs(a.col_y - b.col_y)[v].tolist()

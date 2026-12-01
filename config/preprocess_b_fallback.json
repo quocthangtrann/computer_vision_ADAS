@@ -1,5 +1,5 @@
 {
- "_comment": "Tiền xử lý cho B (hd640s1, dự phòng). Giống preprocess_b.json trừ int8_meta.",
+ "_comment": "Preprocessing for B (hd640s1, fallback). Same as preprocess_b.json except for int8_meta.",
  "frame_wh": [
   1280,
   720

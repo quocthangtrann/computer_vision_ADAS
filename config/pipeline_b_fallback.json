@@ -1,5 +1,5 @@
 {
- "_comment": "Pipeline cho B (hd640s1_p1s5_kdT, 1 shard): DỰ PHÒNG từ 2026-11-25, B2 là mô hình chính (pipeline_b.json). Tham số tầng 2 CHƯA chỉnh trên ảnh webcam thật.",
+ "_comment": "Pipeline for B (hd640s1_p1s5_kdT, 1 shard): FALLBACK since 2026-11-25, B2 is the main model (pipeline_b.json). The tier-2 parameters are NOT yet tuned on real webcam images.",
  "model_name": "fsnet_m_p1s5",
  "pack_dir": "handoff_s3b_fsnet_m_p1s5_640x320",
  "preprocess": "preprocess_b_fallback.json",

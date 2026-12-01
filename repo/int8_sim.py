@@ -1,13 +1,13 @@
-"""Mô phỏng INT8 bằng số nguyên thật cho FSNet 4 lớp, mọi cỡ ảnh vào (mặc định 320x160).
-Giả định Y6 mặc định (CHƯA xác nhận với FPGA): activation đối xứng, zero-point 0, sau ReLU trong [0, 127];
-trọng số đối xứng theo kênh; bias INT32; tái lượng tử (acc*M0 + 2^(shift-1)) >> shift với M0 trong [2^30, 2^31]; tích lũy không giới hạn.
-Dùng:  python repo/int8_sim.py --run runs/NAME [--arch fsnet_m] [--w 320 --h 160] [--out handoff_s3b] [--calib handoff_s3a_v2/calib]
+"""Real-integer INT8 simulation for the 4-class FSNet, any input size (default 320x160).
+Default Y6 assumptions (NOT yet confirmed with the FPGA): symmetric activations, zero-point 0, after ReLU in [0, 127];
+symmetric per-channel weights; INT32 bias; requantization (acc*M0 + 2^(shift-1)) >> shift with M0 in [2^30, 2^31]; unbounded accumulation.
+Usage:  python repo/int8_sim.py --run runs/NAME [--arch fsnet_m] [--w 320 --h 160] [--out handoff_s3b] [--calib handoff_s3a_v2/calib]
        python repo/int8_sim.py --weights models_final/X_weights.pt --arch fsnet_m_p1s5 --w 640 --h 320 --out handoff_s3b_hd640   # HD
-Cỡ khác 320x160: ảnh hiệu chuẩn lấy ở data/v2/hd_calib_{w}x{h}/ (dựng bằng repo/make_hd_calib.py); ảnh test lấy ở cache
-data/v2/pilot_drv_x_{w}x{h}.npy (408 dòng split_v2 == test), nhãn luôn là pilot_drv_y_320x160.npy.
-Đánh giá đúng như iou_320 của train_v3.py: logit INT8 -> bilinear lên (h, w) -> argmax -> thu nhỏ NEAREST về 160x320 -> so nhãn 320x160.
-Bước FP32 so với final_metrics.json của run (sai lệch lớn hơn --tol thì DỪNG, không lượng tử hóa tiếp).
-sha256 byte của ONNX phụ thuộc phiên bản torch/onnx; muốn so với một ONNX cũ cùng trọng số thì so dấu vân tay trọng số:
+For sizes other than 320x160: the calibration images are taken from data/v2/hd_calib_{w}x{h}/ (built by repo/make_hd_calib.py); the test images are taken from the cache
+data/v2/pilot_drv_x_{w}x{h}.npy (the 408 rows with split_v2 == test), the labels are always pilot_drv_y_320x160.npy.
+Evaluated exactly like iou_320 of train_v3.py: INT8 logits -> bilinear up to (h, w) -> argmax -> NEAREST downscale to 160x320 -> compare with the 320x160 labels.
+The FP32 step is compared with the run's final_metrics.json (a deviation larger than --tol STOPS, no further quantization).
+The byte sha256 of an ONNX file depends on the torch/onnx version; to compare with an older ONNX of the same weights, compare the weight fingerprint:
        python repo/int8_sim.py --fingerprint handoff_s3b/fsnet_m_c4_320x160.onnx
 """
 import os, sys, json, time, argparse, hashlib, subprocess
@@ -24,11 +24,11 @@ ROOT = os.environ.get('CAPSTONE_ROOT', '/content/drive/MyDrive/capstone_ai')
 V2 = 'data/v2'
 MEAN = np.array([123.675, 116.28, 103.53], np.float32).reshape(1, 3, 1, 1)
 STD = np.array([58.395, 57.12, 57.375], np.float32).reshape(1, 3, 1, 1)
-CLASSES = ['không đường', 'không thuộc ta', 'làn đang đi', 'làn kề']
+CLASSES = ['not road', 'road not ours', 'ego lane', 'adjacent lane']
 
 
 class Net:
-    """Đồ thị ONNX: Conv/Relu/MaxPool/Resize/Concat. Nhóm các tensor phải chung thang đo (qua ReLU, MaxPool, Resize, Concat)."""
+    """ONNX graph: Conv/Relu/MaxPool/Resize/Concat. Groups the tensors that must share one scale (through ReLU, MaxPool, Resize, Concat)."""
     def __init__(self, path):
         self.path = path
         g = onnx.load(path).graph
@@ -41,7 +41,7 @@ class Net:
         self.pre_relu = set()
         for n in self.nodes:
             if n.op_type == 'Relu':
-                assert len(self.cons[n.input[0]]) == 1, 'đầu ra conv đi nhiều nơi trước ReLU'
+                assert len(self.cons[n.input[0]]) == 1, 'a conv output goes to several places before the ReLU'
                 self.pre_relu.add(n.input[0])
         self.parent = {}
         for n in self.nodes:
@@ -64,8 +64,8 @@ class Net:
 
 
 def onnx_fingerprint(path):
-    """sha256 của trọng số và bias các Conv theo thứ tự đồ thị (chỉ giá trị float32, không tên, không tiêu đề tệp).
-    Không phụ thuộc phiên bản torch/onnx đã xuất tệp, nên so được hai tệp ONNX cùng trọng số nhưng khác sha256 byte."""
+    """sha256 of the Conv weights and biases in graph order (float32 values only, no names, no file header).
+    Independent of the torch/onnx version that exported the file, so two ONNX files with the same weights but different byte sha256 can be compared."""
     g = onnx.load(path).graph
     init = {i.name: numpy_helper.to_array(i) for i in g.initializer}
     h = hashlib.sha256()
@@ -82,7 +82,7 @@ def preprocess(path):
 
 
 def calibrate(net, calib_dir, hw=None):
-    """Biên độ từng tensor trên ảnh hiệu chuẩn: 'max' (lớn nhất) và 'pct' (phân vị 99,99). hw = (h, w) mong đợi của ảnh."""
+    """Range of each tensor on the calibration images: 'max' (largest) and 'pct' (99.99th percentile). hw = the (h, w) expected of the images."""
     mdl = onnx.load(net.path)
     gg = mdl.graph
     have = {o.name for o in gg.output}
@@ -99,7 +99,7 @@ def calibrate(net, calib_dir, hw=None):
     for f in files:
         x = preprocess(f'{calib_dir}/{f}')
         if hw is not None and x.shape[2:] != tuple(hw):
-            raise SystemExit(f'ảnh hiệu chuẩn {calib_dir}/{f} có cỡ (h, w) = {x.shape[2:]}, mô hình cần {tuple(hw)}')
+            raise SystemExit(f'calibration image {calib_dir}/{f} has size (h, w) = {x.shape[2:]}, the model needs {tuple(hw)}')
         outs = dict(zip(names, sess.run(None, {'image': np.ascontiguousarray(x)})))
         outs['image'] = x
         for nm, a in outs.items():
@@ -109,8 +109,8 @@ def calibrate(net, calib_dir, hw=None):
             amax['max'][nm] = max(amax['max'].get(nm, 0.0), float(v.max()))
             amax['pct'][nm] = max(amax['pct'].get(nm, 0.0), float(np.percentile(v, 99.99)))
     if not files:
-        raise SystemExit(f'không có ảnh .png nào trong {calib_dir}')
-    print(len(files), 'ảnh hiệu chuẩn |', len(amax['max']), 'tensor', flush=True)
+        raise SystemExit(f'no .png images in {calib_dir}')
+    print(len(files), 'calibration images |', len(amax['max']), 'tensors', flush=True)
     return amax
 
 
@@ -146,9 +146,9 @@ def build(net, amax, method):
 
 
 def conv_exact(x, Wq, k):
-    """Conv số nguyên CHÍNH XÁC: x (N,C,H,W) số nguyên, Wq (O,C,k,k) số nguyên lưu float64, padding same, stride 1.
-    Cộng k*k lát cắt, mỗi lát một phép nhân ma trận float64 (chính xác vì |acc| < 2^26 << 2^53). Không dùng F.conv2d: conv float64 của
-    torch 2.2.2 (CPU) từng trả kết quả SAI (5e14, NaN) ở lớp 128 kênh, 5x10, bất kể bố cục bộ nhớ. Khác cách im2col của int8_ref.py."""
+    """EXACT integer conv: x (N,C,H,W) integers, Wq (O,C,k,k) integers stored as float64, padding same, stride 1.
+    Sum of k*k slices, each slice one float64 matrix multiplication (exact because |acc| < 2^26 << 2^53). Does not use F.conv2d: torch 2.2.2's (CPU) float64 conv
+    once returned WRONG results (5e14, NaN) on a 128-channel 5x10 layer, whatever the memory layout. Different from int8_ref.py's im2col approach."""
     N, C, H, W = x.shape
     p = k // 2
     xp = np.pad(x, ((0, 0), (0, 0), (p, p), (p, p))).astype(np.float64)
@@ -156,12 +156,12 @@ def conv_exact(x, Wq, k):
     for dy in range(k):
         for dx in range(k):
             acc += np.tensordot(Wq[:, :, dy, dx], xp[:, :, dy:dy + H, dx:dx + W], axes=([1], [1])).transpose(1, 0, 2, 3)
-    assert np.abs(acc).max() < 2 ** 53, 'tích lũy vượt 2^53: phép cộng float64 không còn chính xác'
+    assert np.abs(acc).max() < 2 ** 53, 'accumulation exceeds 2^53: float64 addition is no longer exact'
     return acc
 
 
 def forward(net, S, L, xf, stats=None):
-    """Suy luận bằng số nguyên. xf: ảnh đã chuẩn hóa (N,3,H,W) float32. Trả về dict mọi tensor (số nguyên)."""
+    """Integer inference. xf: the normalized image (N,3,H,W) float32. Returns a dict of every tensor (integers)."""
     T = {'image': np.clip(np.floor(xf / S('image') + 0.5), -127, 127).astype(np.int64)}
     for n in net.nodes:
         op, o = n.op_type, n.output[0]
@@ -198,24 +198,24 @@ def iou_from_conf(c):
 
 
 def metrics(Y, P):
-    v = Y < 4          # 255 (và 254) bị bỏ qua, như train_v3.py
+    v = Y < 4          # 255 (and 254) are ignored, as in train_v3.py
     return iou_from_conf(np.bincount(Y[v].astype(np.int64) * 4 + P[v], minlength=16))
 
 
 def pred_at(lg, w, h):
-    """Logit (n, 4, hq, wq) float32 -> lớp (n, h, w): phóng bilinear (align_corners=False) rồi argmax."""
+    """Logits (n, 4, hq, wq) float32 -> classes (n, h, w): bilinear upsample (align_corners=False) then argmax."""
     return F.interpolate(torch.from_numpy(lg), size=(h, w), mode='bilinear', align_corners=False).argmax(1).numpy().astype(np.uint8)
 
 
 def to320(P):
-    """Thu nhỏ NEAREST về 160x320, đúng như evaluate() của train_v3.py (cỡ 320x160 thì giữ nguyên)."""
+    """NEAREST downscale to 160x320, exactly like evaluate() of train_v3.py (for the 320x160 size it is kept as is)."""
     if P.shape[1:] == (160, 320):
         return P
     return F.interpolate(torch.from_numpy(P).unsqueeze(1).float(), size=(160, 320), mode='nearest').squeeze(1).numpy().astype(np.uint8)
 
 
 def score(lg, ref, Y320, w, h, chunk=8):
-    """IoU ở lưới 320x160 (như iou_320) và độ trùng pixel so với ref (None = so với chính nó), theo khối để không tốn RAM."""
+    """IoU on the 320x160 grid (like iou_320) and pixel agreement with ref (None = with itself), in blocks to save RAM."""
     conf, ag, n, ag3, n3 = np.zeros(16), 0, 0, 0, 0
     for i in range(0, len(lg), chunk):
         P = pred_at(lg[i:i + chunk], w, h)
@@ -229,7 +229,7 @@ def score(lg, ref, Y320, w, h, chunk=8):
 
 
 def default_dirs(w, h):
-    """(thư mục ảnh hiệu chuẩn, thư mục ảnh test) mặc định theo cỡ."""
+    """(calibration image directory, test image directory) default by size."""
     if (w, h) == (320, 160):
         return 'handoff_s3a_v2/calib', 'handoff_s3a_v2/test'
     return f'{V2}/hd_calib_{w}x{h}', f'{V2}/hd_test_{w}x{h}'
@@ -237,23 +237,23 @@ def default_dirs(w, h):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--run', default=None, help='thư mục run, ví dụ runs/b9s4_c4aug_s0 (cần last.pt; ["model"] là trọng số triển khai)')
-    ap.add_argument('--weights', default=None, help='thay cho --run: state_dict đã tách, ví dụ models_final/B_hd640_p1s5_kdT_s0_weights.pt (nạp strict)')
-    ap.add_argument('--metrics', default=None, help='final_metrics.json để đối chiếu bước FP32 (mặc định: cạnh --run, hoặc *_final_metrics.json cạnh --weights)')
+    ap.add_argument('--run', default=None, help='run directory, e.g. runs/b9s4_c4aug_s0 (needs last.pt; ["model"] is the deployed weights)')
+    ap.add_argument('--weights', default=None, help='instead of --run: a split-out state_dict, e.g. models_final/B_hd640_p1s5_kdT_s0_weights.pt (loaded strictly)')
+    ap.add_argument('--metrics', default=None, help='final_metrics.json to check the FP32 step against (default: next to --run, or *_final_metrics.json next to --weights)')
     ap.add_argument('--arch', default='fsnet_m')
     ap.add_argument('--w', type=int, default=320)
     ap.add_argument('--h', type=int, default=160)
     ap.add_argument('--out', default='handoff_s3b')
-    ap.add_argument('--calib', default=None, help='mặc định theo cỡ: handoff_s3a_v2/calib (320x160) hoặc data/v2/hd_calib_{w}x{h}')
-    ap.add_argument('--tol', type=float, default=0.002, help='sai lệch IoU tối đa của ONNX FP32 so với final_metrics.json; hơn thì dừng')
-    ap.add_argument('--fingerprint', default=None, help='chỉ in sha256 byte và dấu vân tay trọng số của một tệp ONNX có sẵn rồi thoát')
+    ap.add_argument('--calib', default=None, help='default by size: handoff_s3a_v2/calib (320x160) or data/v2/hd_calib_{w}x{h}')
+    ap.add_argument('--tol', type=float, default=0.002, help='largest IoU deviation of the FP32 ONNX from final_metrics.json; beyond it, stop')
+    ap.add_argument('--fingerprint', default=None, help='only print the byte sha256 and the weight fingerprint of an existing ONNX file, then exit')
     a = ap.parse_args()
     if a.fingerprint:
         print('sha256 byte        :', hashlib.sha256(open(a.fingerprint, 'rb').read()).hexdigest())
-        print('dấu vân tay trọng số:', onnx_fingerprint(a.fingerprint))
+        print('weight fingerprint:', onnx_fingerprint(a.fingerprint))
         return
     if bool(a.run) == bool(a.weights):
-        raise SystemExit('cần đúng một trong --run và --weights')
+        raise SystemExit('exactly one of --run and --weights is required')
     w, h = a.w, a.h
     src = a.run or a.weights
     os.chdir(ROOT)
@@ -267,13 +267,13 @@ def main():
     else: mpath = a.weights[:-len('_weights.pt')] + '_final_metrics.json' if a.weights.endswith('_weights.pt') else None
     fm = json.load(open(mpath)) if mpath and os.path.exists(mpath) else None
     if fm is not None:
-        assert fm.get('arch', 'fsnet_m') == a.arch, f'{mpath}: arch {fm.get("arch")} khác --arch {a.arch}'
-        assert (fm.get('w', 320), fm.get('h', 160)) == (w, h), f'{mpath}: cỡ {fm.get("w", 320)}x{fm.get("h", 160)} khác --w {w} --h {h}'
+        assert fm.get('arch', 'fsnet_m') == a.arch, f'{mpath}: arch {fm.get("arch")} differs from --arch {a.arch}'
+        assert (fm.get('w', 320), fm.get('h', 160)) == (w, h), f'{mpath}: size {fm.get("w", 320)}x{fm.get("h", 160)} differs from --w {w} --h {h}'
 
-    print(f'=== 1) xuất ONNX ({a.arch}, {w}x{h})', flush=True)
-    assert a.arch in mc.PRESETS, f'không có preset {a.arch}'
+    print(f'=== 1) export ONNX ({a.arch}, {w}x{h})', flush=True)
+    assert a.arch in mc.PRESETS, f'no preset {a.arch}'
     pc = mc.PRESETS[a.arch]; need = 2 ** (4 + pc.get('pre', 0) + (1 if pc.get('e5') else 0))
-    assert w % need == 0 and h % need == 0, f'{a.arch} cần w, h chia hết cho {need}'
+    assert w % need == 0 and h % need == 0, f'{a.arch} needs w, h divisible by {need}'
     m = mc.build_fsnet(a.arch, num_classes=4)
     ck = torch.load(src if a.weights else f'{a.run}/last.pt', map_location='cpu', weights_only=False)
     sd = ck['model'] if 'model' in ck else ck
@@ -281,52 +281,52 @@ def main():
     epoch = int(ck['epoch']) if 'epoch' in ck else int((fm or {}).get('epochs', -1))
     m.eval()
     bad = mc.contract_violations(m)
-    assert not bad, f'vi phạm hợp đồng toán tử v1: {bad}'
+    assert not bad, f'operator contract v1 violated: {bad}'
     path = f'{a.out}/{a.arch}_c4_{w}x{h}.onnx'
-    print('epoch:', epoch, '| toán tử:', mc.export_onnx(m, path, h=h, w=w, opset=13))
+    print('epoch:', epoch, '| operators:', mc.export_onnx(m, path, h=h, w=w, opset=13))
     rows = mc.layer_table(m, h=h, w=w)
     pd.DataFrame(rows).rename_axis('conv').to_csv(f'{a.out}/layer_table.csv')
     gmac, params = sum(r['mac'] for r in rows) / 1e9, sum(p.numel() for p in m.parameters()) / 1e6
     with torch.no_grad():
-        hq, wq = mc.fuse_for_deploy(m)(torch.zeros(1, 3, h, w)).shape[2:]       # lưới logit, đo từ một lượt xuôi
+        hq, wq = mc.fuse_for_deploy(m)(torch.zeros(1, 3, h, w)).shape[2:]       # logit grid, measured from one forward pass
     json.dump(dict(run=src, arch=a.arch, epoch=epoch, gmac=round(gmac, 4), params_M=round(params, 3), w=w, h=h, logit_hw=[int(hq), int(wq)]),
               open(f'{a.out}/export_info.json', 'w'))
-    print(f'{len(rows)} conv | {gmac:.4f} GMAC | {params:.3f} M tham số | lưới logit {wq}x{hq} | sha256 onnx: {hashlib.sha256(open(path, "rb").read()).hexdigest()}', flush=True)
-    print('  dấu vân tay trọng số (không phụ thuộc phiên bản torch/onnx):', onnx_fingerprint(path), flush=True)
+    print(f'{len(rows)} conv | {gmac:.4f} GMAC | {params:.3f} M parameters | logit grid {wq}x{hq} | sha256 onnx: {hashlib.sha256(open(path, "rb").read()).hexdigest()}', flush=True)
+    print('  weight fingerprint (independent of the torch/onnx version):', onnx_fingerprint(path), flush=True)
 
-    print('=== 2) FP32 (ONNX) trên 408 ảnh test (có nhãn), IoU ở lưới 320x160', flush=True)
+    print('=== 2) FP32 (ONNX) on the 408 test images (labeled), IoU on the 320x160 grid', flush=True)
     man = pd.read_csv(f'{V2}/pilot_drv_manifest.csv')
     te = np.where(man.split_v2.values == 'test')[0]
     X = np.load(f'{V2}/pilot_drv_x_{w}x{h}.npy', mmap_mode='r')
     Y320 = np.ascontiguousarray(np.load(f'{V2}/pilot_drv_y_320x160.npy', mmap_mode='r')[te])
-    assert X.shape[1:3] == (h, w), f'cache ảnh có cỡ {X.shape[1:3]}, cần {(h, w)}'
-    assert len(X) == len(man), f'cache ảnh có {len(X)} dòng, manifest có {len(man)}'
+    assert X.shape[1:3] == (h, w), f'image cache has size {X.shape[1:3]}, need {(h, w)}'
+    assert len(X) == len(man), f'image cache has {len(X)} rows, the manifest has {len(man)}'
     xin = lambda i, j: (np.ascontiguousarray(X[te[i:j]]).astype(np.float32).transpose(0, 3, 1, 2) - MEAN) / STD
     sess = ort.InferenceSession(path, providers=['CPUExecutionProvider'])
     assert tuple(sess.get_outputs()[0].shape[1:]) == (4, int(hq), int(wq)), sess.get_outputs()[0].shape
     lg_fp = np.concatenate([sess.run(None, {'image': np.ascontiguousarray(xin(i, i + 1))})[0] for i in range(len(te))])
     sc_fp = score(lg_fp, None, Y320, w, h)
     iou_fp, road_fp = sc_fp['iou'], sc_fp['road']
-    print('  ONNX FP32 :', [round(v, 4) for v in iou_fp], '| IoU đường', round(road_fp, 4))
+    print('  ONNX FP32 :', [round(v, 4) for v in iou_fp], '| road IoU', round(road_fp, 4))
     if fm is None:
-        print(f'  CẢNH BÁO: không có final_metrics.json ({mpath}): KHÔNG đối chiếu được bước FP32')
+        print(f'  WARNING: no final_metrics.json ({mpath}): the FP32 step CANNOT be cross-checked')
     else:
         k = '_320' if 'iou_320' in fm else ''
         ref_iou, ref_road = fm['iou' + k], fm['road_iou' + k]
         dev = max(max(abs(x - y) for x, y in zip(iou_fp, ref_iou)), abs(road_fp - ref_road))
-        print(f'  final_metrics (iou{k}):', [round(v, 4) for v in ref_iou], '| IoU đường', round(ref_road, 4), f'| lệch lớn nhất {dev:.4f} (ngưỡng {a.tol})')
+        print(f'  final_metrics (iou{k}):', [round(v, 4) for v in ref_iou], '| road IoU', round(ref_road, 4), f'| largest deviation {dev:.4f} (threshold {a.tol})')
         if dev > a.tol:
-            raise SystemExit(f'DỪNG: ONNX FP32 lệch {dev:.4f} so với {mpath} (> {a.tol}). Kiểm trọng số, --arch, --w, --h, bộ ảnh test; chưa lượng tử hóa.')
-        print('  khớp final_metrics.json: ĐẠT', flush=True)
+            raise SystemExit(f'STOP: ONNX FP32 deviates by {dev:.4f} from {mpath} (> {a.tol}). Check the weights, --arch, --w, --h, the test image set; not quantized yet.')
+        print('  matches final_metrics.json: PASS', flush=True)
 
-    print('=== 3) hiệu chuẩn', flush=True)
+    print('=== 3) calibration', flush=True)
     net = Net(path)
     amax = calibrate(net, calib_dir, hw=(h, w))
 
-    print('=== 4) INT8 trên 408 ảnh test', flush=True)
+    print('=== 4) INT8 on the 408 test images', flush=True)
     bs = max(1, 8 * 320 * 160 // (w * h))
-    table = [dict(mô_hình='FP32 (ONNX)', **{n: round(v, 4) for n, v in zip(CLASSES, iou_fp)}, IoU_đường=round(road_fp, 4),
-                  trùng_pixel=1.0, trùng_pixel_320=1.0, lệch_logit_pct=0.0)]
+    table = [dict(model='FP32 (ONNX)', **{n: round(v, 4) for n, v in zip(CLASSES, iou_fp)}, road_iou=round(road_fp, 4),
+                  pixel_agree=1.0, pixel_agree_320=1.0, logit_dev_pct=0.0)]
     summ = {}
     for method in ['max', 'pct']:
         S, L = build(net, amax, method)
@@ -335,23 +335,23 @@ def main():
         sc = score(lg, lg_fp, Y320, w, h)
         iou, road = sc['iou'], sc['road']
         dev = 100 * float(np.abs(lg - lg_fp).mean() / np.abs(lg_fp).max())
-        table.append(dict(mô_hình=f'INT8 ({method})', **{n: round(v, 4) for n, v in zip(CLASSES, iou)}, IoU_đường=round(road, 4),
-                          trùng_pixel=round(sc['agree'], 4), trùng_pixel_320=round(sc['agree_320'], 4), lệch_logit_pct=round(dev, 3)))
+        table.append(dict(model=f'INT8 ({method})', **{n: round(v, 4) for n, v in zip(CLASSES, iou)}, road_iou=round(road, 4),
+                          pixel_agree=round(sc['agree'], 4), pixel_agree_320=round(sc['agree_320'], 4), logit_dev_pct=round(dev, 3)))
         lay = []
         for o, l in L.items():
             lay.append(dict(conv=o, cin=l['cin'], cout=l['cout'], k=l['k'], relu=l['relu'], s_x=l['s_x'], s_y=l['s_y'],
                             M0_min=int(l['M0'].min()), M0_max=int(l['M0'].max()), shift_min=int(l['sh'].min()), shift_max=int(l['sh'].max()),
-                            max_acc=stats[o], bit_tich_luy_can=int(np.ceil(np.log2(stats[o] + 1))) + 1))
+                            max_acc=stats[o], acc_bits_needed=int(np.ceil(np.log2(stats[o] + 1))) + 1))
         pd.DataFrame(lay).to_csv(f'{a.out}/int8_layers_{method}.csv', index=False)
         summ[method] = dict(iou=iou, road=road, agree=sc['agree'], agree_320=sc['agree_320'], logit_dev_pct=dev,
-                            max_acc_bits=max(r['bit_tich_luy_can'] for r in lay))
-        print(f'  {method}: xong sau {time.time() - t0:.0f}s', flush=True)
+                            max_acc_bits=max(r['acc_bits_needed'] for r in lay))
+        print(f'  {method}: done after {time.time() - t0:.0f}s', flush=True)
     print(pd.DataFrame(table).to_string(index=False))
-    print('(IoU ở lưới 320x160; trùng_pixel: ở lưới ' + f'{w}x{h}' + ', trùng_pixel_320: sau khi thu nhỏ nearest)')
-    print('\nINT8 trừ FP32 (âm = giảm):')
+    print('(IoU on the 320x160 grid; pixel_agree: on the ' + f'{w}x{h}' + ' grid, pixel_agree_320: after nearest downscaling)')
+    print('\nINT8 minus FP32 (negative = drop):')
     for method, r in zip(['max', 'pct'], table[1:]):
-        print(f'  {method}:', {n: round(r[n] - table[0][n], 4) for n in CLASSES + ['IoU_đường']})
-    print('bit tích lũy có dấu cần thiết (lớn nhất qua các lớp):', {k: v['max_acc_bits'] for k, v in summ.items()})
+        print(f'  {method}:', {n: round(r[n] - table[0][n], 4) for n in CLASSES + ['road_iou']})
+    print('max signed accumulator bits needed (largest over the layers):', {k: v['max_acc_bits'] for k, v in summ.items()})
     json.dump(dict(fp32=dict(iou=iou_fp, road=road_fp), **summ, config=dict(arch=a.arch, w=w, h=h, logit_hw=[int(hq), int(wq)], calib=calib_dir, source=src)),
               open(f'{a.out}/int8_sim_summary.json', 'w'), indent=1)
 

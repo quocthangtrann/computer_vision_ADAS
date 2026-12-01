@@ -1,11 +1,11 @@
-# Tham chieu INT8 thuan so nguyen, chi dung NumPy. LUU Y: dua tren gia dinh Y6 (xem int8_meta.json), chua xac nhan voi FPGA.
+# Pure-integer INT8 reference, NumPy only. NOTE: based on the Y6 assumptions (see int8_meta.json), not yet confirmed with the FPGA.
 import json, os, numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
 def conv_int(x, Wq, k):
-    # x (N,C,H,W) int64; Wq (O,C,k,k); padding same, stride 1. Tinh bang float64 nhung CHINH XAC vi |acc| << 2^53.
+    # x (N,C,H,W) int64; Wq (O,C,k,k); padding same, stride 1. Computed in float64 but EXACT because |acc| << 2^53.
     p = k // 2
     win = sliding_window_view(np.pad(x, ((0, 0), (0, 0), (p, p), (p, p))), (k, k), axis=(2, 3))
     N, C, H, W = x.shape
@@ -45,12 +45,12 @@ if __name__ == '__main__':
     gold = np.load(os.path.join(HERE, 'golden_int8.npz'))
     lg = np.load(os.path.join(HERE, 'test_int8_logits_quarter.npy'))
     ks = sorted(int(k[1:]) for k in gold.files if k.startswith('x'))
-    # co vao/ra doc tu int8_meta.json (khong viet cung 320x160); tep tham chieu phai khop voi co do (chi dung ASCII, de chay duoc moi noi)
+    # input/output sizes are read from int8_meta.json (not hard-coded to 320x160); the reference files must match the sizes (ASCII only, so it runs anywhere)
     in_shape, out_shape = tuple(meta['input']['shape']), tuple(meta['output']['shape'])
-    print(f'co vao (n,c,h,w) = {in_shape} | co ra = {out_shape}')
-    assert lg.shape[1:] == out_shape[1:], f'test_int8_logits_quarter.npy co co {lg.shape[1:]}, int8_meta.json ghi {out_shape[1:]}'
+    print(f'input (n,c,h,w) = {in_shape} | output = {out_shape}')
+    assert lg.shape[1:] == out_shape[1:], f'test_int8_logits_quarter.npy has size {lg.shape[1:]}, int8_meta.json says {out_shape[1:]}'
     for k in ks:
-        assert gold[f'x{k}'].shape == in_shape[1:] or gold[f'x{k}'].shape == in_shape, f'golden x{k} co co {gold[f"x{k}"].shape}, int8_meta.json ghi {in_shape}'
+        assert gold[f'x{k}'].shape == in_shape[1:] or gold[f'x{k}'].shape == in_shape, f'golden x{k} has size {gold[f"x{k}"].shape}, int8_meta.json says {in_shape}'
     bad = n = 0
     for k in ks:
         T = run(model, meta, gold[f'x{k}'])
@@ -61,5 +61,5 @@ if __name__ == '__main__':
                 bad += d
                 n += T[op['out']].size
         bad += int((T[meta['output']['name']][0].astype(np.int8) != lg[k]).sum())
-    print('anh:', len(ks), '| gia tri so sanh:', n, '| gia tri lech:', bad)
-    print('KET QUA:', 'DAT (trung tung bit)' if bad == 0 else 'LECH')
+    print('images:', len(ks), '| values compared:', n, '| values differing:', bad)
+    print('RESULT:', 'PASS (bit-identical)' if bad == 0 else 'MISMATCH')

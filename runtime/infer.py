@@ -1,16 +1,16 @@
-"""Phần chạy mạng. Mọi backend có cùng giao diện:  run(x) -> types.Logits
+"""The network-running part. Every backend has the same interface:  run(x) -> types.Logits
 
-  x:  (1, 3, H, W) int8, C-contiguous, NCHW, kênh RGB, q = clip(floor(((RGB - mean) / std) / s_in + 0.5), -127, 127)
-      (s_in = int8_meta.json["input"]["scale"]). Riêng OnnxBackend(input_kind="float") nhận (1, 3, H, W) float32 đã chuẩn hóa.
-  ra: Logits(q = (4, h, w) int8, scale = int8_meta.json["output"]["scale"])  hoặc  Logits(f = (4, h, w) float32) với ONNX.
-      B: H x W = 320 x 640, h x w = 40 x 80, lớp theo thứ tự types.CLASSES.
+  x:  (1, 3, H, W) int8, C-contiguous, NCHW, RGB channels, q = clip(floor(((RGB - mean) / std) / s_in + 0.5), -127, 127)
+      (s_in = int8_meta.json["input"]["scale"]). Only OnnxBackend(input_kind="float") takes an already normalized (1, 3, H, W) float32.
+  out: Logits(q = (4, h, w) int8, scale = int8_meta.json["output"]["scale"])  or  Logits(f = (4, h, w) float32) for ONNX.
+      B: H x W = 320 x 640, h x w = 40 x 80, classes in the order of types.CLASSES.
 
-Backend:
-  onnx     onnxruntime trên tệp ONNX FP32 của gói (BN đã gộp). Dùng để đối chiếu, không phải đường INT8.
-  int8ref  bản tham chiếu số nguyên thuần NumPy (int8_ref.py của gói, giống repo/int8_ref.py) với int8_model.npz, int8_meta.json.
-           Chậm (vài giây mỗi khung trên A53, chưa đo) nhưng trùng từng bit với int8_sim.py: dùng để kiểm IP.
-  vart     DPU qua VART (TV2, bản đối chứng): CHƯA làm.
-  ip       IP CNN tự thiết kế trên PL (TV2): CHƯA làm.
+Backends:
+  onnx     onnxruntime on the pack's FP32 ONNX file (BN already folded). For cross-checking, not the INT8 path.
+  int8ref  pure-NumPy integer reference (the pack's int8_ref.py, same as repo/int8_ref.py) with int8_model.npz, int8_meta.json.
+           Slow (a few seconds per frame on the A53, not measured) but bit-identical to int8_sim.py: used to verify the IP.
+  vart     DPU through VART (TV2, baseline): NOT DONE.
+  ip       the custom CNN IP on the PL (TV2): NOT DONE.
 """
 import importlib.util
 import json
@@ -23,7 +23,7 @@ from runtime.preprocess import load_json
 
 
 class Backend:
-    input_kind = 'int8'        # 'int8' hoặc 'float'
+    input_kind = 'int8'        # 'int8' or 'float'
     name = ''
 
     def run(self, x) -> T.Logits:
@@ -43,10 +43,10 @@ class OnnxBackend(Backend):
         self.input_kind = input_kind
         self.input_scale = input_scale
         assert input_kind in ('float', 'int8'), input_kind
-        assert input_kind == 'float' or input_scale is not None, 'input_kind="int8" cần input_scale để giải lượng tử đầu vào'
+        assert input_kind == 'float' or input_scale is not None, 'input_kind="int8" needs input_scale to dequantize the input'
 
     def run(self, x):
-        if self.input_kind == 'int8':      # giải lượng tử đầu vào: mạng FP32 thấy đúng ảnh mà IP thấy
+        if self.input_kind == 'int8':      # dequantize the input: the FP32 network sees exactly the image the IP sees
             assert x.dtype == np.int8, x.dtype
             x = x.astype(np.float32) * np.float32(self.input_scale)
         out = self.sess.run(None, {self.inp: np.ascontiguousarray(x, np.float32)})[0]
@@ -66,10 +66,10 @@ class Int8RefBackend(Backend):
     def __init__(self, pack_dir, int8_ref_py=None):
         py = int8_ref_py or os.path.join(pack_dir, 'int8_ref.py')
         if not os.path.exists(py):
-            raise FileNotFoundError(f'không thấy {py} (gói INT8 phải có int8_ref.py, hoặc chỉ "int8_ref_py" tới repo/int8_ref.py)')
+            raise FileNotFoundError(f'{py} not found (the INT8 pack must contain int8_ref.py, or point "int8_ref_py" to repo/int8_ref.py)')
         self.ref = _load_module(py)
         z = np.load(os.path.join(pack_dir, 'int8_model.npz'))
-        self.model = {k: z[k] for k in z.files}          # giải nén một lần (NpzFile giải nén lại mỗi lần truy cập)
+        self.model = {k: z[k] for k in z.files}          # decompress once (NpzFile decompresses again on every access)
         self.meta = load_json(os.path.join(pack_dir, 'int8_meta.json'))
         self.in_shape = tuple(self.meta['input']['shape'])
         self.out_name = self.meta['output']['name']
@@ -82,37 +82,37 @@ class Int8RefBackend(Backend):
 
 
 class VartBackend(Backend):
-    """DPU (Vitis AI, VART) trên KV260: bản đối chứng của TV2. CHƯA làm.
+    """DPU (Vitis AI, VART) on the KV260: TV2's baseline. NOT DONE.
 
-    Cần: tệp .xmodel biên dịch từ cùng ONNX (Vitis AI quantizer có thang riêng, KHÔNG dùng int8_model.npz).
-    Đầu vào DPU thường là NHWC int8 với thang lũy thừa 2 (fix_point): q_dpu = round(x * 2^fix_point), khác s_in của gói.
-    Đầu ra: NHWC int8 (1, 40, 80, 4) với fix_point riêng -> chuyển về (4, 40, 80) và scale = 2^-fix_point.
-    Bộ nhớ: dùng bộ đệm của runner (get_inputs()/get_outputs()), không cấp phát mỗi khung.
+    Needs: an .xmodel compiled from the same ONNX (the Vitis AI quantizer has its own scales, do NOT use int8_model.npz).
+    The DPU input is usually NHWC int8 with a power-of-2 scale (fix_point): q_dpu = round(x * 2^fix_point), different from the pack's s_in.
+    Output: NHWC int8 (1, 40, 80, 4) with its own fix_point -> convert to (4, 40, 80) and scale = 2^-fix_point.
+    Memory: use the runner's buffers (get_inputs()/get_outputs()), no allocation per frame.
     """
     name = 'vart'
 
     def __init__(self, *a, **k):
-        raise NotImplementedError('backend vart chưa làm: chờ TV2 (xmodel, fix_point vào/ra)')
+        raise NotImplementedError('the vart backend is not done: waiting for TV2 (xmodel, input/output fix_point)')
 
 
 class IpBackend(Backend):
-    """IP CNN tự thiết kế trên PL (TV2). CHƯA làm: chờ hợp đồng bộ nhớ (E3, Y6).
+    """The custom CNN IP on the PL (TV2). NOT DONE: waiting for the memory contract (E3, Y6).
 
-    Giả định bố cục (CHƯA xác nhận với TV2):
-      vào  DDR, int8, NCHW liền khối, (1, 3, 320, 640) = 614.400 byte; kênh RGB; thang s_in của int8_meta.json.
-           IP có thể cần đệm kênh 3 -> 16 (câu hỏi 5 trong README của gói) và địa chỉ căn 64 byte.
-      ra   DDR, int8, NCHW, (1, 4, 40, 80) = 12.800 byte; logit = q * s_out (int8_meta.json["output"]["scale"]).
-      điều khiển: ghi địa chỉ vào/ra vào thanh ghi AXI-Lite, bật start, chờ ngắt hoặc thăm dò cờ done (driver UIO hoặc XRT).
-    Kiểm IP: so từng bit đầu ra với Int8RefBackend trên golden_int8.npz của gói.
+    Assumed layout (NOT yet confirmed with TV2):
+      in   DDR, int8, contiguous NCHW, (1, 3, 320, 640) = 614,400 bytes; RGB channels; scale s_in from int8_meta.json.
+           The IP may need the channels padded from 3 to 16 (question 5 in the pack README) and 64-byte aligned addresses.
+      out  DDR, int8, NCHW, (1, 4, 40, 80) = 12,800 bytes; logit = q * s_out (int8_meta.json["output"]["scale"]).
+      control: write the in/out addresses to the AXI-Lite registers, set start, wait for the interrupt or poll the done flag (UIO or XRT driver).
+    Verifying the IP: compare the output bit by bit with Int8RefBackend on the pack's golden_int8.npz.
     """
     name = 'ip'
 
     def __init__(self, *a, **k):
-        raise NotImplementedError('backend ip chưa làm: chờ TV2 (driver, địa chỉ, bố cục bộ nhớ)')
+        raise NotImplementedError('the ip backend is not done: waiting for TV2 (driver, addresses, memory layout)')
 
 
 def make_backend(cfg, pack_dir, input_scale):
-    """cfg: mục "backend" của config/pipeline_*.json (chuỗi tên hoặc dict có khóa "name")."""
+    """cfg: the "backend" entry of config/pipeline_*.json (a name string or a dict with a "name" key)."""
     if isinstance(cfg, str):
         cfg = {'name': cfg}
     name = cfg['name']
@@ -124,4 +124,4 @@ def make_backend(cfg, pack_dir, input_scale):
         return VartBackend(cfg)
     if name == 'ip':
         return IpBackend(cfg)
-    raise ValueError(f'backend không biết: {name}')
+    raise ValueError(f'unknown backend: {name}')

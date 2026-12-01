@@ -1,19 +1,19 @@
-"""Vẽ kết quả lên khung camera để kiểm bằng mắt (cần OpenCV). Không dùng trong vòng lặp thời gian thực."""
+"""Draw the results on the camera frame to check them by eye (needs OpenCV). Not for use in the real-time loop."""
 import numpy as np
 
 from runtime import types as T
 
-COLORS = np.array([[0, 0, 0], [255, 160, 0], [0, 200, 0], [0, 120, 255]], np.uint8)     # RGB cho lớp 0..3
+COLORS = np.array([[0, 0, 0], [255, 160, 0], [0, 200, 0], [0, 120, 255]], np.uint8)     # RGB for classes 0..3
 
 
 def overlay(frame_rgb, r: T.PerceptionResult, alpha=0.4):
-    """frame_rgb (h, w, 3) uint8; r có mask (process(..., keep=True)). Trả về ảnh RGB đã vẽ."""
+    """frame_rgb (h, w, 3) uint8; r has a mask (process(..., keep=True)). Returns the drawn RGB image."""
     import cv2
     out = frame_rgb.copy()
     if r.mask is not None:
         M = r.mask.grid_to_frame
         h, w = out.shape[:2]
-        A = M[:2, :].astype(np.float32)          # lưới -> khung (nguồn -> đích): warpAffine tự lấy nghịch đảo; cùng quy ước tâm pixel
+        A = M[:2, :].astype(np.float32)          # grid -> frame (source -> destination): warpAffine inverts it itself; same pixel-center convention
         col = cv2.warpAffine(COLORS[r.mask.m], A, (w, h), flags=cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT)
         lab = cv2.warpAffine(r.mask.m, A, (w, h), flags=cv2.INTER_NEAREST, borderValue=255)
         sel = (lab > 0) & (lab < 4)

@@ -1,11 +1,11 @@
-"""Augmentation mạnh hơn cho train.py (bật bằng --aug strong). Chạy trên GPU, cùng giao diện với augment() gốc.
+"""Stronger augmentation for train_v3.py (enabled with --aug strong). Runs on the GPU, same interface as the original augment().
 
-x: float N,3,H,W (0..255); y: long N,H,W (0, 1, 255). Trả về (x đã clamp 0..255, y).
+x: float N,3,H,W (0..255); y: long N,H,W (0, 1, 255). Returns (x clamped to 0..255, y).
 
-Khác bản gốc:
-  - Tỉ lệ 0,6..1,2 (có cả thu nhỏ, trước đây chỉ phóng to 0,7..1,0), lệch tỉ lệ khung ±10%, xoay ±5 độ.
-    Vùng ngoài ảnh khi thu nhỏ được gán nhãn 255 (bị loss bỏ qua).
-  - Cân bằng màu theo kênh, độ bão hòa, gamma, làm mờ, nhiễu Gauss (mô phỏng webcam khác miền).
+Differences from the original:
+  - Scale 0.6..1.2 (including zooming out, previously only zooming in 0.7..1.0), frame aspect-ratio change ±10%, rotation ±5 degrees.
+    The area outside the image when zooming out is labeled 255 (ignored by the loss).
+  - Per-channel color balance, saturation, gamma, blur, Gaussian noise (to mimic a different-domain webcam).
 """
 import math
 
@@ -25,12 +25,12 @@ def _gauss_blur(x, sigma, k=7):
 
 def augment(x, y, dev):
     n, _, H, W = x.shape
-    # --- lật ngang
+    # --- horizontal flip
     f = torch.rand(n, device=dev) < 0.5
     x = torch.where(f.view(-1, 1, 1, 1), x.flip(3), x)
     y = torch.where(f.view(-1, 1, 1), y.flip(2), y)
-    # --- hình học: tỉ lệ, lệch tỉ lệ, xoay, dịch
-    s = torch.empty(n, device=dev).uniform_(0.6, 1.2)          # <1 phóng to, >1 thu nhỏ
+    # --- geometry: scale, aspect-ratio change, rotation, shift
+    s = torch.empty(n, device=dev).uniform_(0.6, 1.2)          # <1 zooms in, >1 zooms out
     asp = torch.empty(n, device=dev).uniform_(0.9, 1.1)
     rot = torch.empty(n, device=dev).uniform_(-5.0, 5.0) * math.pi / 180
     sx, sy = s * asp.sqrt(), s / asp.sqrt()
@@ -44,19 +44,19 @@ def augment(x, y, dev):
     x = F.grid_sample(x, g, mode="bilinear", padding_mode="reflection", align_corners=False)
     ys = F.grid_sample((y.float() + 1).unsqueeze(1), g, mode="nearest", padding_mode="zeros",
                        align_corners=False).squeeze(1)
-    y = torch.where(ys < 0.5, torch.full_like(ys, 255.0), ys - 1).long()   # ngoài ảnh -> bỏ qua
-    # --- quang học
+    y = torch.where(ys < 0.5, torch.full_like(ys, 255.0), ys - 1).long()   # outside the image -> ignored
+    # --- photometric
     b = torch.empty(n, 1, 1, 1, device=dev).uniform_(0.6, 1.4)
     c = torch.empty(n, 1, 1, 1, device=dev).uniform_(0.7, 1.3)
     mean = x.mean((1, 2, 3), keepdim=True)
     x = ((x - mean) * c + mean) * b
-    x = x * torch.empty(n, 3, 1, 1, device=dev).uniform_(0.9, 1.1)               # lệch màu theo kênh
+    x = x * torch.empty(n, 3, 1, 1, device=dev).uniform_(0.9, 1.1)               # per-channel color shift
     gray = x.mean(1, keepdim=True)
-    x = gray + (x - gray) * torch.empty(n, 1, 1, 1, device=dev).uniform_(0.7, 1.3)  # bão hòa
+    x = gray + (x - gray) * torch.empty(n, 1, 1, 1, device=dev).uniform_(0.7, 1.3)  # saturation
     x = x.clamp(0, 255)
     gam = torch.empty(n, 1, 1, 1, device=dev).uniform_(0.8, 1.25)
     x = 255.0 * (x / 255.0).pow(gam)
-    # --- làm mờ (30% ảnh, sigma chung cho cả lô) và nhiễu Gauss (50% ảnh)
+    # --- blur (30% of the images, one sigma for the whole batch) and Gaussian noise (50% of the images)
     bl = torch.rand(n, device=dev) < 0.3
     if bl.any():
         sigma = float(torch.empty(1).uniform_(0.4, 1.5))

@@ -1,13 +1,13 @@
-"""Kết quả 4 tầng của tầng nhận thức và gói nhị phân perception_v0 (mô tả đầy đủ: docs/interfaces/perception_v0.md).
+"""The 4 output tiers of the perception layer and the perception_v0 binary packet (full description: docs/interfaces/perception_v0.md).
 
-Tầng 0  Logits      logit INT8 ở lưới đầu ra của mạng (1/8 ảnh vào với B: 4 x 40 x 80) kèm thang (logit = q * scale).
-Tầng 1  Mask        mặt nạ uint8 ở lưới ảnh vào của mạng (B: 320 x 640): 0 không đường, 1 đường không thuộc ta, 2 làn đang đi, 3 làn kề.
-Tầng 2  Tier2       tọa độ pixel KHUNG CAMERA (gốc ở góc trên trái, x sang phải, y xuống dưới; tâm pixel ở số nguyên, như OpenCV):
-                    N cột: hàng xa nhất còn đi được tính liên tục từ đáy lên; M hàng mẫu: mép trái, mép phải, tâm làn đang đi.
-Tầng 3  Tier3       hệ xe, đơn vị cm. CHƯA có hiệu chuẩn webcam (S4): mọi giá trị là NaN, mọi cờ hợp lệ bằng 0.
+Tier 0  Logits      INT8 logits on the network output grid (1/8 of the input image for B: 4 x 40 x 80) plus a scale (logit = q * scale).
+Tier 1  Mask        uint8 mask on the network input grid (B: 320 x 640): 0 not road, 1 road not ours, 2 ego lane, 3 adjacent lane.
+Tier 2  Tier2       CAMERA FRAME pixel coordinates (origin at the top-left corner, x to the right, y downwards; pixel centers at integers, as in OpenCV):
+                    N columns: the farthest row still drivable, counted continuously from the bottom up; M sample rows: left edge, right edge, center of the ego lane.
+Tier 3  Tier3       vehicle frame, units cm. NO webcam calibration yet (S4): every value is NaN and every validity flag is 0.
 
-Mọi giá trị không hợp lệ là NaN và có cờ bằng 0: luôn đọc cờ trước khi dùng giá trị.
-Chỉ dùng thư viện chuẩn và NumPy.
+Every invalid value is NaN and has its flag set to 0: always read the flag before using the value.
+Uses only the standard library and NumPy.
 """
 import struct
 import zlib
@@ -16,45 +16,45 @@ from typing import Dict, Optional, Tuple
 
 import numpy as np
 
-CLASSES = ('không đường', 'không thuộc ta', 'làn đang đi', 'làn kề')
+CLASSES = ('not road', 'road not ours', 'ego lane', 'adjacent lane')
 NOT_ROAD, ROAD_NOT_OURS, EGO_LANE, ADJ_LANE = 0, 1, 2, 3
 
-# cờ của từng cột (tầng 2 và 3)
-COL_VALID = 1          # pixel đáy của cột đi được, giá trị y có nghĩa
-COL_REACHES_TOP = 2    # đi được tới tận hàng trên cùng của lưới: khoảng trống thật có thể xa hơn (y là cận)
-# cờ của từng hàng mẫu (tầng 2 và 3)
-ROW_LEFT = 1           # thấy mép trái của làn đang đi (không chạm biên trái ảnh)
-ROW_RIGHT = 2          # thấy mép phải (không chạm biên phải ảnh)
-ROW_CENTER = 4         # tâm hợp lệ (cả hai mép đều thấy)
-ROW_OBSTACLE = 8       # trong làn có vùng "không đường" bị kẹp giữa hai đoạn làn đang đi (vật cản trong làn)
-ROW_FOUND = 16         # hàng có pixel làn đang đi (dù mép có chạm biên)
+# per-column flags (tiers 2 and 3)
+COL_VALID = 1          # the bottom pixel of the column is drivable, the y value is meaningful
+COL_REACHES_TOP = 2    # drivable up to the top row of the grid: the real free space may extend farther (y is a bound)
+# per-sample-row flags (tiers 2 and 3)
+ROW_LEFT = 1           # left edge of the ego lane seen (does not touch the left image border)
+ROW_RIGHT = 2          # right edge seen (does not touch the right image border)
+ROW_CENTER = 4         # center valid (both edges seen)
+ROW_OBSTACLE = 8       # inside the lane, a "not road" region is sandwiched between two ego-lane segments (obstacle in the lane)
+ROW_FOUND = 16         # the row has ego-lane pixels (even if an edge touches the border)
 
-# cờ của gói (trường flags trong tiêu đề)
+# packet flags (the flags field in the header)
 PKT_HAS_LOGITS = 1
 PKT_HAS_MASK = 2
 PKT_TIER3_CALIBRATED = 4
-PKT_DRIVABLE_CLASS1 = 8    # "đi được" của tầng 2 có tính cả lớp 1 (đường không thuộc ta)
-PKT_FAST_POST = 16         # hậu xử lý không phải bản chuẩn (fast, half hoặc quarter): tầng 2 tính trên lưới thưa hơn lưới ảnh vào
+PKT_DRIVABLE_CLASS1 = 8    # the tier-2 "drivable" also counts class 1 (road not ours)
+PKT_FAST_POST = 16         # post-processing is not the standard one (fast, half or quarter): tier 2 is computed on a grid coarser than the input image
 
 MAGIC = b'PERC'
 VERSION = 0
 #        magic ver hsz seq  t_cap t_pub flags fw  fh  gw  gh  ncol nrow model plsz t_pre t_inf t_post t_t2
 HEADER = struct.Struct('<4sHHIQQIHHHHHH16sIIIII')
-STAGES = ('pre', 'infer', 'post', 'tier2')     # thời gian từng khâu (micro giây) ghi trong tiêu đề
-LOGITS_HDR = struct.Struct('<fHHHH6f')        # scale, c, h, w, dự phòng, affine 2x3 (lưới logit -> khung)
-MASK_HDR = struct.Struct('<HH6f')             # h, w, affine 2x3 (lưới mặt nạ -> khung)
+STAGES = ('pre', 'infer', 'post', 'tier2')     # time of each stage (microseconds) stored in the header
+LOGITS_HDR = struct.Struct('<fHHHH6f')        # scale, c, h, w, reserved, affine 2x3 (logit grid -> frame)
+MASK_HDR = struct.Struct('<HH6f')             # h, w, affine 2x3 (mask grid -> frame)
 CRC = struct.Struct('<I')
 
 
 @dataclass
 class Logits:
-    """Tầng 0. q: int8 (C, h, w) kèm scale; hoặc f: float32 (C, h, w) khi backend trả số thực (ONNX)."""
+    """Tier 0. q: int8 (C, h, w) with a scale; or f: float32 (C, h, w) when the backend returns floats (ONNX)."""
     q: Optional[np.ndarray] = None
     scale: Optional[float] = None
     f: Optional[np.ndarray] = None
 
     def as_float(self) -> np.ndarray:
-        """Đổi về số thực đúng như int8_sim.logits_of: q.astype(float32) * float32(scale)."""
+        """Convert to floats exactly as int8_sim.logits_of does: q.astype(float32) * float32(scale)."""
         if self.f is not None:
             return self.f
         return self.q.astype(np.float32) * np.float32(self.scale)
@@ -66,16 +66,16 @@ class Logits:
 
 @dataclass
 class Mask:
-    """Tầng 1. m: uint8 (h, w), giá trị 0..3. grid_to_frame: ma trận 3x3 đổi (x, y, 1) ở lưới này sang pixel khung."""
+    """Tier 1. m: uint8 (h, w), values 0..3. grid_to_frame: 3x3 matrix mapping (x, y, 1) on this grid to frame pixels."""
     m: np.ndarray
     grid_to_frame: np.ndarray
 
 
 @dataclass
 class Tier2:
-    """Tầng 2, đơn vị pixel khung camera (float32). Cột i: col_x[i] là x của cột, col_y[i] là mép trên của đoạn đi được
-    liên tục tính từ đáy lưới (ranh giới giữa pixel đi được cuối cùng và pixel không đi được phía trên nó).
-    Hàng k (k = 0 là hàng gần xe nhất): row_y[k], mép trái row_left[k], mép phải row_right[k], tâm row_center[k] của làn đang đi."""
+    """Tier 2, in camera-frame pixels (float32). Column i: col_x[i] is the x of the column, col_y[i] is the top edge of the drivable segment
+    that runs continuously from the bottom of the grid (the boundary between the last drivable pixel and the non-drivable pixel above it).
+    Row k (k = 0 is the row nearest the vehicle): row_y[k], left edge row_left[k], right edge row_right[k], center row_center[k] of the ego lane."""
     col_x: np.ndarray
     col_y: np.ndarray
     col_flags: np.ndarray
@@ -96,7 +96,7 @@ class Tier2:
 
 @dataclass
 class Tier3:
-    """Tầng 3, hệ xe, cm (float32). Trục: fwd về phía trước từ cản trước, lat sang trái dương. CHƯA hiệu chuẩn: NaN, cờ 0."""
+    """Tier 3, vehicle frame, cm (float32). Axes: fwd forward from the front bumper, lat positive to the left. NOT calibrated: NaN, flags 0."""
     col_lat_cm: np.ndarray
     col_fwd_cm: np.ndarray
     col_flags: np.ndarray
@@ -118,7 +118,7 @@ class PerceptionResult:
     seq: int
     t_capture_ns: int
     frame_wh: Tuple[int, int]
-    grid_wh: Tuple[int, int]          # lưới dùng để tính tầng 2 (lưới ảnh vào của mạng, hoặc lưới logit ở bản nhanh)
+    grid_wh: Tuple[int, int]          # grid used to compute tier 2 (the network input grid, or the logit grid in the fast variants)
     tier2: Tier2
     tier3: Tier3
     model: str = ''
@@ -160,10 +160,10 @@ def _u8(a, n):
 
 
 def payload_size(n_cols, n_rows, logits_chw=None, mask_hw=None):
-    """Số byte phần thân (không gồm tiêu đề và CRC)."""
-    n = 2 * 4 * (2 * n_cols + 4 * n_rows)             # tầng 2 và tầng 3: số thực
+    """Size in bytes of the body (excluding the header and the CRC)."""
+    n = 2 * 4 * (2 * n_cols + 4 * n_rows)             # tiers 2 and 3: floats
     fl = 2 * (n_cols + n_rows)
-    n += fl + _pad4(fl)                                  # cờ uint8, đệm cho chia hết 4
+    n += fl + _pad4(fl)                                  # uint8 flags, padded to a multiple of 4
     if logits_chw is not None:
         c, h, w = logits_chw
         n += LOGITS_HDR.size + c * h * w + _pad4(c * h * w)
@@ -178,10 +178,10 @@ def packet_size(n_cols, n_rows, logits_chw=None, mask_hw=None):
 
 
 def pack(r: PerceptionResult, include_logits=False, include_mask=False, t_publish_ns=None) -> bytes:
-    """PerceptionResult -> bytes (little-endian). Tầng 0 và 1 chỉ đóng khi được yêu cầu và có trong r."""
+    """PerceptionResult -> bytes (little-endian). Tiers 0 and 1 are packed only when requested and present in r."""
     t2, t3 = r.tier2, r.tier3
     N, M = t2.n_cols, t2.n_rows
-    assert t3.col_flags.shape == (N,) and t3.row_flags.shape == (M,), 'tầng 3 phải cùng số cột, số hàng với tầng 2'
+    assert t3.col_flags.shape == (N,) and t3.row_flags.shape == (M,), 'tier 3 must have the same number of columns and rows as tier 2'
     inc_l = include_logits and r.logits is not None and r.logits.q is not None
     inc_m = include_mask and r.mask is not None
     flags = ((PKT_HAS_LOGITS if inc_l else 0) | (PKT_HAS_MASK if inc_m else 0) | (PKT_TIER3_CALIBRATED if r.tier3_calibrated else 0)
@@ -217,19 +217,19 @@ class PacketError(ValueError):
 
 
 def unpack(buf: bytes) -> PerceptionResult:
-    """bytes -> PerceptionResult. Kiểm magic, phiên bản, độ dài và CRC32; sai thì báo PacketError."""
+    """bytes -> PerceptionResult. Checks the magic, the version, the length and the CRC32; raises PacketError on any mismatch."""
     if len(buf) < HEADER.size + CRC.size:
-        raise PacketError(f'gói quá ngắn: {len(buf)} byte')
+        raise PacketError(f'packet too short: {len(buf)} bytes')
     (magic, ver, hsz, seq, tc, tp, flags, fw, fh, gw, gh, N, M, model, plsz, *tu) = HEADER.unpack_from(buf, 0)
     if magic != MAGIC:
-        raise PacketError(f'magic sai: {magic!r}')
+        raise PacketError(f'wrong magic: {magic!r}')
     if ver != VERSION:
-        raise PacketError(f'phiên bản {ver}, bộ giải gói này là {VERSION}')
+        raise PacketError(f'version {ver}, this decoder is version {VERSION}')
     if hsz != HEADER.size or len(buf) != hsz + plsz + CRC.size:
-        raise PacketError(f'độ dài sai: tiêu đề {hsz}, thân {plsz}, gói {len(buf)}')
+        raise PacketError(f'wrong length: header {hsz}, body {plsz}, packet {len(buf)}')
     (crc,) = CRC.unpack_from(buf, len(buf) - CRC.size)
     if zlib.crc32(buf[:-CRC.size]) & 0xFFFFFFFF != crc:
-        raise PacketError('CRC32 sai')
+        raise PacketError('CRC32 mismatch')
     o = hsz
 
     def f32(n):
@@ -261,7 +261,7 @@ def unpack(buf: bytes) -> PerceptionResult:
         mask = Mask(np.frombuffer(buf, np.uint8, h * w, o).reshape(h, w).copy(), _from6(aff))
         o += h * w + _pad4(h * w)
     if o != hsz + plsz:
-        raise PacketError(f'thân gói dài {plsz} byte nhưng đọc được {o - hsz}')
+        raise PacketError(f'packet body is {plsz} bytes but {o - hsz} were read')
     return PerceptionResult(
         seq=seq, t_capture_ns=tc, frame_wh=(fw, fh), grid_wh=(gw, gh),
         tier2=Tier2(cx, cy, cf2, ry, rl, rr, rc, rf2),

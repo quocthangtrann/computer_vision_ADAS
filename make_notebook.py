@@ -1,6 +1,9 @@
-"""Sinh 4 notebook Colab cho mô hình B (fsnet_m_p1s5, 640x320): 10_data, 20_train, 30_eval, 40_int8.
-Sửa mã ở đây (và trong repo/, runtime/), commit, push, rồi chạy cell đầu (DEPLOY) của notebook trên Colab.
-Chạy:  python make_notebook.py
+"""Generate the 4 Colab notebooks for model B2 (fsnet_m_p1s5, 640x320): 10_data, 20_train, 30_eval, 40_int8.
+Edit code here (and in repo/, runtime/), commit, push, then run the first (DEPLOY) cell of a notebook on Colab.
+Run:  python make_notebook.py
+
+The cell text below is deliberately left in Vietnamese: the notebooks already exist in that form (Colab saved
+two of them with outputs), and regenerating them with different text would wipe those outputs.
 """
 import json, os
 os.makedirs('notebooks', exist_ok=True)
@@ -427,4 +430,4 @@ NOTEBOOKS = [('10_data', [DEPLOY, D_STATUS, D_CACHE, D_SPOT, D_SHARDS, D_WATCH])
 if __name__ == '__main__':
     for name, cells in NOTEBOOKS:
         json.dump(nb(cells), open(f'notebooks/{name}.ipynb', 'w'), ensure_ascii=False, indent=1)
-        print('đã tạo notebooks/' + name + '.ipynb')
+        print('wrote notebooks/' + name + '.ipynb')

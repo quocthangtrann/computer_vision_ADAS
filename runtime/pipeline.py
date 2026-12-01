@@ -1,14 +1,14 @@
-"""Khung camera -> tiền xử lý -> mạng -> hậu xử lý -> gói kết quả perception_v0, ghi thời gian từng khâu.
+"""Camera frame -> preprocessing -> network -> post-processing -> perception_v0 result packet, with the time of each stage recorded.
 
-Dùng (trên board hoặc Colab, từ thư mục gốc của mã):
-  python -m runtime.pipeline --config config/pipeline_b.json --root THƯ_MỤC_CHỨA_GÓI --images 'anh/*.jpg' [--backend onnx]
-         [--mode standard|fast|half|quarter] [--resize pil_bilinear|cv2_linear|cv2_area] [--overlap] [--out goi.bin] [--n 20]
-Chạy gối đầu (--overlap, Pipeline.run_stream): luồng phụ tiền xử lý khung t+1 trong lúc luồng chính chạy mạng, hậu xử lý, tầng 2 của khung t.
-  Thông lượng tăng, độ trễ mỗi khung tăng thêm khoảng một khung. Chỉ dùng threading (cv2 và NumPy nhả GIL ở các phép trên mảng lớn).
-Đường dẫn trong cấu hình: "preprocess" tính từ thư mục của tệp cấu hình; "pack_dir" tính từ --root
-(mặc định biến môi trường PERCEPTION_ROOT, rồi CAPSTONE_ROOT, rồi thư mục hiện tại).
+Usage (on the board or Colab, from the root directory of the code):
+  python -m runtime.pipeline --config config/pipeline_b.json --root DIR_CONTAINING_THE_PACK --images 'images/*.jpg' [--backend onnx]
+         [--mode standard|fast|half|quarter] [--resize pil_bilinear|cv2_linear|cv2_area] [--overlap] [--out packets.bin] [--n 20]
+Overlapped run (--overlap, Pipeline.run_stream): a helper thread preprocesses frame t+1 while the main thread runs the network, post-processing and tier 2 of frame t.
+  Throughput goes up, and the per-frame latency grows by about one frame. Uses only threading (cv2 and NumPy release the GIL in the large-array operations).
+Paths in the configuration: "preprocess" is relative to the directory of the configuration file; "pack_dir" is relative to --root
+(default: the PERCEPTION_ROOT environment variable, then CAPSTONE_ROOT, then the current directory).
 """
-if __name__ == '__main__' and not __package__:      # chạy kiểu "python runtime/pipeline.py": tránh runtime/types.py che mô-đun types chuẩn
+if __name__ == '__main__' and not __package__:      # run as "python runtime/pipeline.py": keep runtime/types.py from shadowing the standard types module
     import os as _os, sys as _sys
     _here = _os.path.dirname(_os.path.abspath(__file__))
     _sys.path[:] = [p for p in _sys.path if _os.path.abspath(p or '.') != _here]
@@ -36,7 +36,7 @@ def default_root():
 
 class Pipeline:
     def __init__(self, config, root=None, backend=None, mode=None, resize=None):
-        """config: đường dẫn tệp JSON hoặc dict. backend (tên hoặc một đối tượng Backend), mode, resize: ghi đè mục tương ứng trong cấu hình."""
+        """config: path of a JSON file or a dict. backend (a name or a Backend object), mode, resize: override the matching entries of the configuration."""
         cdir = '.'
         if isinstance(config, str):
             cdir = os.path.dirname(os.path.abspath(config))
@@ -49,7 +49,7 @@ class Pipeline:
         self.pack_dir = resolve(config.get('pack_dir', ''), self.root)
         if resize:
             pcfg = dict(pcfg, resize=resize)
-        self.pre = Preprocessor(pcfg, self.root)          # "int8_meta" trong cấu hình tiền xử lý tính từ root
+        self.pre = Preprocessor(pcfg, self.root)          # "int8_meta" in the preprocessing configuration is relative to root
         if isinstance(backend, Backend):
             self.backend = backend
         else:
@@ -68,15 +68,15 @@ class Pipeline:
         self.net_hw = (self.pre.out_wh[1], self.pre.out_wh[0])
 
     def process(self, frame, t_capture_ns=None, color=None, keep=False):
-        """Một khung -> PerceptionResult. keep=True giữ tầng 0 và tầng 1 trong kết quả (để đóng gói hoặc kiểm)."""
+        """One frame -> PerceptionResult. keep=True keeps tiers 0 and 1 in the result (for packing or checking)."""
         t_cap = int(t_capture_ns if t_capture_ns is not None else time.monotonic_ns())
         t0 = time.perf_counter_ns()
         p = self.pre(frame, color)
         return self.process_prepared(p, t_cap, keep, t0)
 
     def process_prepared(self, p, t_capture_ns=None, keep=False, t0=None, t_pre_us=None):
-        """Phần sau tiền xử lý (dùng lại một Prepared cho nhiều backend khi đánh giá). t0: lúc bắt đầu tiền xử lý (perf_counter_ns).
-        t_pre_us: thời gian tiền xử lý đã đo ở nơi khác (chạy gối đầu); khi đó thời gian đổi kiểu đầu vào cho backend float không tính vào "pre"."""
+        """The part after preprocessing (reuse one Prepared for several backends when evaluating). t0: start of preprocessing (perf_counter_ns).
+        t_pre_us: preprocessing time measured elsewhere (overlapped run); in that case the time to convert the input type for a float backend is not counted in "pre"."""
         t_cap = int(t_capture_ns if t_capture_ns is not None else time.monotonic_ns())
         tm = {}
         t0 = t0 if t0 is not None else time.perf_counter_ns()
@@ -99,11 +99,11 @@ class Pipeline:
             logits_grid_to_frame=logit_grid_to_frame(p.grid_to_frame, self.net_hw, lg.shape[-2:]))
 
     def run_stream(self, frames, keep=False, overlap=True, depth=1):
-        """Chạy một dòng khung, trả về (generator) từng PerceptionResult theo đúng thứ tự.
-        frames: iterable của khung (h, w, 3) uint8, hoặc của cặp (khung, t_capture_ns). overlap=True: luồng phụ lấy khung và tiền xử lý
-        khung t+1 trong lúc luồng chính chạy mạng, hậu xử lý, tầng 2 của khung t (hàng đợi giới hạn `depth` khung đã tiền xử lý).
-        Kết quả y hệt chạy tuần tự process(); chỉ đổi thời gian. t_capture_ns mặc định là lúc luồng phụ nhận khung.
-        Lỗi ở luồng phụ (kể cả trong iterable frames) được ném lại ở nơi gọi. Bỏ dở vòng lặp thì luồng phụ dừng."""
+        """Run a stream of frames, returning (a generator of) each PerceptionResult in order.
+        frames: an iterable of (h, w, 3) uint8 frames, or of (frame, t_capture_ns) pairs. overlap=True: a helper thread takes frames and preprocesses
+        frame t+1 while the main thread runs the network, post-processing and tier 2 of frame t (a queue bounded to `depth` preprocessed frames).
+        The results are identical to running process() sequentially; only the timing changes. t_capture_ns defaults to the moment the helper thread receives the frame.
+        An error in the helper thread (including inside the frames iterable) is re-raised at the caller. If the loop is abandoned, the helper thread stops."""
         def split(it):
             return (it[0], it[1]) if isinstance(it, tuple) else (it, None)
         if not overlap:
@@ -136,7 +136,7 @@ class Pipeline:
                     if not put((p, tc, (time.perf_counter_ns() - t0) // 1000)):
                         return
                 put(END)
-            except BaseException as e:      # noqa: BLE001: chuyển nguyên lỗi sang luồng chính
+            except BaseException as e:      # noqa: BLE001: pass the error through unchanged to the main thread
                 put(e)
 
         th = threading.Thread(target=work, name='perception-pre', daemon=True)
@@ -160,7 +160,7 @@ class Pipeline:
 
 
 def read_image(path):
-    """Đọc ảnh thành RGB uint8 (OpenCV nếu có, không thì PIL)."""
+    """Read an image as RGB uint8 (OpenCV if available, otherwise PIL)."""
     try:
         import cv2
         im = cv2.imread(path, cv2.IMREAD_COLOR)
@@ -184,20 +184,20 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--config', default='config/pipeline_b.json')
     ap.add_argument('--root', default=None)
-    ap.add_argument('--images', required=True, help="mẫu glob, ví dụ 'anh/*.jpg' (ảnh khung camera, cỡ theo config preprocess)")
-    ap.add_argument('--backend', default=None, help='ghi đè backend: onnx | int8ref | vart | ip')
-    ap.add_argument('--mode', default=None, help='ghi đè hậu xử lý: standard | fast | half (lưới 1/2) | quarter (lưới 1/4)')
-    ap.add_argument('--resize', default=None, help='ghi đè cách resize của tiền xử lý: pil_bilinear | cv2_linear | cv2_area')
-    ap.add_argument('--overlap', action='store_true', help='chạy gối đầu hai luồng (Pipeline.run_stream); in thông lượng')
-    ap.add_argument('--n', type=int, default=0, help='chỉ N ảnh đầu')
-    ap.add_argument('--out', default=None, help='ghi các gói nối tiếp nhau vào tệp này')
+    ap.add_argument('--images', required=True, help="glob pattern, e.g. 'images/*.jpg' (camera frame images, size per the preprocess config)")
+    ap.add_argument('--backend', default=None, help='override the backend: onnx | int8ref | vart | ip')
+    ap.add_argument('--mode', default=None, help='override the post-processing: standard | fast | half (1/2 grid) | quarter (1/4 grid)')
+    ap.add_argument('--resize', default=None, help='override the preprocessing resize method: pil_bilinear | cv2_linear | cv2_area')
+    ap.add_argument('--overlap', action='store_true', help='run overlapped on two threads (Pipeline.run_stream); prints the throughput')
+    ap.add_argument('--n', type=int, default=0, help='only the first N images')
+    ap.add_argument('--out', default=None, help='write the packets one after another into this file')
     a = ap.parse_args()
     files = sorted(glob.glob(a.images))[:a.n or None]
     if not files:
-        raise SystemExit(f'không có ảnh nào khớp {a.images}')
+        raise SystemExit(f'no image matches {a.images}')
     pl = Pipeline(a.config, a.root, a.backend, a.mode, a.resize)
-    print(f'backend {pl.backend.name} | tiền xử lý {pl.pre.method} | hậu xử lý {pl.post.mode} | lưới vào {pl.net_hw[1]}x{pl.net_hw[0]} | '
-          f'{"gối đầu" if a.overlap else "tuần tự"} | {len(files)} ảnh', flush=True)
+    print(f'backend {pl.backend.name} | preprocessing {pl.pre.method} | post-processing {pl.post.mode} | input grid {pl.net_hw[1]}x{pl.net_hw[0]} | '
+          f'{"overlapped" if a.overlap else "sequential"} | {len(files)} images', flush=True)
     rows, fh = [], open(a.out, 'wb') if a.out else None
     results = pl.run_stream((read_image(f) for f in files), overlap=a.overlap)
     tw = time.perf_counter()
@@ -210,15 +210,15 @@ def main():
         if fh:
             fh.write(buf)
         t2 = r.tier2
-        print(f'{os.path.basename(f)}: {len(buf)} byte | cột hợp lệ {int((t2.col_flags & T.COL_VALID > 0).sum())}/{t2.n_cols} | '
-              f'tâm làn hợp lệ {int((t2.row_flags & T.ROW_CENTER > 0).sum())}/{t2.n_rows} | ' + ' '.join(f'{k} {v / 1000:.1f}' for k, v in tm.items()) + ' ms',
+        print(f'{os.path.basename(f)}: {len(buf)} bytes | valid columns {int((t2.col_flags & T.COL_VALID > 0).sum())}/{t2.n_cols} | '
+              f'valid lane centers {int((t2.row_flags & T.ROW_CENTER > 0).sum())}/{t2.n_rows} | ' + ' '.join(f'{k} {v / 1000:.1f}' for k, v in tm.items()) + ' ms',
               flush=True)
     if fh:
         fh.close()
-    print(f'tổng thời gian {1000 * (time.perf_counter() - tw):.0f} ms cho {len(files)} khung (gồm đọc ảnh, đóng gói, in): {1000 * (time.perf_counter() - tw) / len(files):.1f} ms mỗi khung')
-    print('thời gian (ms):')
+    print(f'total time {1000 * (time.perf_counter() - tw):.0f} ms for {len(files)} frames (including image reading, packing, printing): {1000 * (time.perf_counter() - tw) / len(files):.1f} ms per frame')
+    print('time (ms):')
     for k, v in summarize(rows).items():
-        print(f'  {k:6s} trung bình {v["mean_ms"]:8.1f} | p50 {v["p50_ms"]:8.1f} | p95 {v["p95_ms"]:8.1f} | lớn nhất {v["max_ms"]:8.1f}')
+        print(f'  {k:6s} mean {v["mean_ms"]:8.1f} | p50 {v["p50_ms"]:8.1f} | p95 {v["p95_ms"]:8.1f} | max {v["max_ms"]:8.1f}')
 
 
 if __name__ == '__main__':
